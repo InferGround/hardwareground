@@ -1,0 +1,10 @@
+[package]
+name = "hg-abi-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0"
+libc = "0.2"
+libloading = "0.8"

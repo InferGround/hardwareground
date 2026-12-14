@@ -1,0 +1,504 @@
+{
+  "spec": "dsv41f/v1",
+  "backend": {
+    "backend_name": "cpu-ref",
+    "device_name": "Host CPU Reference (FP32/BF16)",
+    "arch_name": "x86_64",
+    "num_devices": 1,
+    "is_reference_cpu": true,
+    "supports_graph": false,
+    "supports_p2p": false,
+    "broker_job_id": null
+  },
+  "gate1": [
+    {
+      "op": "RT-01",
+      "case_name": "malloc_h2d_d2h",
+      "status": "PASS",
+      "cosine": null,
+      "rel_l2": null,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "4096B roundtrip exact"
+    },
+    {
+      "op": "RT-02",
+      "case_name": "stream_event_sync",
+      "status": "PASS",
+      "cosine": null,
+      "rel_l2": null,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "elapsed=0.0002 ms"
+    },
+    {
+      "op": "RT-03",
+      "case_name": "graph_capture_replay",
+      "status": "SKIPPED",
+      "cosine": null,
+      "rel_l2": null,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "backend reports supports_graph=0"
+    },
+    {
+      "op": "RT-04",
+      "case_name": "hbm_streaming_read",
+      "status": "PASS",
+      "cosine": null,
+      "rel_l2": null,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "beta_peak=14.08 GB/s (32 MiB)"
+    },
+    {
+      "op": "RT-05",
+      "case_name": "p2p_0_to_0",
+      "status": "PASS",
+      "cosine": null,
+      "rel_l2": null,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "uni=13.24 GB/s bi=13.24 GB/s lat4k=0.02 us"
+    },
+    {
+      "op": "OP-A1",
+      "case_name": "decode_m1_qkv_bf16",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "M=1 N=1280 K=5120 max_abs=0.000e0"
+    },
+    {
+      "op": "OP-A1",
+      "case_name": "decode_m1_qkv_fp8",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "M=1 N=1280 K=5120 max_abs=0.000e0"
+    },
+    {
+      "op": "OP-A1",
+      "case_name": "decode_m1_kv_bf16",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "M=1 N=576 K=5120 max_abs=0.000e0"
+    },
+    {
+      "op": "OP-A1",
+      "case_name": "decode_m1_kv_fp8",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "M=1 N=576 K=5120 max_abs=0.000e0"
+    },
+    {
+      "op": "OP-A1",
+      "case_name": "decode_m32_oproj_bf16",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "M=32 N=5120 K=1024 max_abs=0.000e0"
+    },
+    {
+      "op": "OP-A1",
+      "case_name": "decode_m32_oproj_fp8",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "M=32 N=5120 K=1024 max_abs=0.000e0"
+    },
+    {
+      "op": "OP-A1",
+      "case_name": "decode_m8_lmhead_parity_bf16",
+      "status": "PASS",
+      "cosine": 0.9999999999999999,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "M=8 N=1280 K=5120 max_abs=0.000e0"
+    },
+    {
+      "op": "OP-A1",
+      "case_name": "decode_m8_lmhead_parity_fp8",
+      "status": "PASS",
+      "cosine": 0.9999999999999999,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "M=8 N=1280 K=5120 max_abs=0.000e0"
+    },
+    {
+      "op": "OP-A2",
+      "case_name": "moe_decode_t6_parity",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "E=48 T=6 H=5120 I=2304"
+    },
+    {
+      "op": "OP-A3",
+      "case_name": "mla_decode_b1_sq1_kv512_parity",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "decode=true B=1 sq=1 kv=512"
+    },
+    {
+      "op": "OP-A3",
+      "case_name": "mla_prefill_sq64_kv256_parity",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "decode=false B=2 sq=32 kv=256"
+    },
+    {
+      "op": "OP-A4",
+      "case_name": "indexer_sq8_kv1024_parity",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "sq=8 kv=1024 idx_exact=true"
+    },
+    {
+      "op": "OP-A5",
+      "case_name": "ep_decode_m8_parity",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "single_rank_roundtrip T=8 H=5120"
+    },
+    {
+      "op": "OP-B1",
+      "case_name": "rmsnorm_m1_d5120_bf16",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "M=1 D=5120 quant=false resid=false max_abs=0.000e0"
+    },
+    {
+      "op": "OP-B1",
+      "case_name": "rmsnorm_m32_d5120_fp8_resid",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "M=32 D=5120 quant=true resid=true max_abs=0.000e0"
+    },
+    {
+      "op": "OP-B1",
+      "case_name": "rmsnorm_m32_d1280_fp8",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "M=32 D=1280 quant=true resid=false max_abs=0.000e0"
+    },
+    {
+      "op": "OP-B1",
+      "case_name": "rmsnorm_m192_d512_bf16",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "M=192 D=512 quant=false resid=false max_abs=0.000e0"
+    },
+    {
+      "op": "OP-B2",
+      "case_name": "kvnorm_m1_d512_decode",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "N=1 D=512 cast_back=1"
+    },
+    {
+      "op": "OP-B2",
+      "case_name": "kvnorm_m32_d512_decode",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "N=32 D=512 cast_back=1"
+    },
+    {
+      "op": "OP-B3",
+      "case_name": "router_m1_e384",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "T=1 E=384 idx_exact=true"
+    },
+    {
+      "op": "OP-B3",
+      "case_name": "router_m32_e384",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "T=32 E=384 idx_exact=true"
+    },
+    {
+      "op": "OP-B4",
+      "case_name": "mhc_m1_d5120",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "T=1 H=5120 iters=20"
+    },
+    {
+      "op": "OP-B4",
+      "case_name": "mhc_m32_d5120",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "T=32 H=5120 iters=20"
+    },
+    {
+      "op": "OP-B5",
+      "case_name": "sampling_b1_v129280",
+      "status": "PASS",
+      "cosine": 1.0,
+      "rel_l2": 0.0,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "B=1 V=129280 top2_exact=true tok=[12015]"
+    }
+  ],
+  "gate2": [
+    {
+      "check": "ldd_dependencies",
+      "status": "PASS",
+      "mem_delta_bytes": null,
+      "host_launch_us": null,
+      "graph_match": null,
+      "detail": "zero libpython/libtorch dependencies"
+    },
+    {
+      "check": "OP-A1_bf16_sys",
+      "status": "PASS",
+      "mem_delta_bytes": 0,
+      "host_launch_us": 230841.5832,
+      "graph_match": null,
+      "detail": "mem_delta=0B host_launch=230841.58us graph_match=None"
+    },
+    {
+      "check": "OP-A1_fp8_sys",
+      "status": "PASS",
+      "mem_delta_bytes": 0,
+      "host_launch_us": 3576358.0438,
+      "graph_match": null,
+      "detail": "mem_delta=0B host_launch=3576358.04us graph_match=None"
+    },
+    {
+      "check": "OP-B1_sys",
+      "status": "PASS",
+      "mem_delta_bytes": 0,
+      "host_launch_us": 3782.9522999999995,
+      "graph_match": null,
+      "detail": "mem_delta=0B host_launch=3782.95us graph_match=None"
+    },
+    {
+      "check": "ep8_8process_concurrency",
+      "status": "PASS",
+      "mem_delta_bytes": null,
+      "host_launch_us": null,
+      "graph_match": null,
+      "detail": "8 OS processes completed ep_create+selftest+dispatch+combine cleanly"
+    }
+  ],
+  "gate3": {
+    "baseline": {
+      "beta_peak_gbs": 15.621658489075362,
+      "f_peak_bf16_tflops": 0.001778558852603401,
+      "f_peak_fp8_tflops": 0.00011746977734658095,
+      "b_comm_unidir_gbs": null,
+      "b_comm_bidir_gbs": null,
+      "p2p_lat_4k_us": null
+    },
+    "entries": [
+      {
+        "op": "OP-A1",
+        "shape_name": "decode_m1_qkv_bf16",
+        "regime": "memory",
+        "status": "MEASURED",
+        "median_us": 7741.643905639648,
+        "host_gap_ratio": 0.00005855827044496992,
+        "bw_gbs": 1.6947304939254977,
+        "tflops": 0.001693077098321668,
+        "mbu": 0.10848595205884622,
+        "mfu": 0.9519376296395211
+      },
+      {
+        "op": "OP-A1",
+        "shape_name": "decode_m1_qkv_fp8",
+        "regime": "memory",
+        "status": "MEASURED",
+        "median_us": 111412.12463378906,
+        "host_gap_ratio": 7.613978672500331e-6,
+        "bw_gbs": 0.0607316306213582,
+        "tflops": 0.00011764608244464668,
+        "mbu": 0.0038876557609955073,
+        "mfu": 1.0
+      },
+      {
+        "op": "OP-A1",
+        "shape_name": "decode_m1_kv_bf16",
+        "regime": "memory",
+        "status": "MEASURED",
+        "median_us": 3483.103036880493,
+        "host_gap_ratio": 0.00015141844285331568,
+        "bw_gbs": 1.696657244252164,
+        "tflops": 0.0016933865973952156,
+        "mbu": 0.10860929045649546,
+        "mfu": 0.9521116464133235
+      },
+      {
+        "op": "OP-A1",
+        "shape_name": "decode_m1_kv_fp8",
+        "regime": "memory",
+        "status": "MEASURED",
+        "median_us": 50066.3948059082,
+        "host_gap_ratio": 7.994129434070297e-6,
+        "bw_gbs": 0.060873406439889054,
+        "tflops": 0.00011780836273244034,
+        "mbu": 0.0038967313542579,
+        "mfu": 1.0
+      },
+      {
+        "op": "OP-A1",
+        "shape_name": "decode_m32_oproj_bf16",
+        "regime": "memory",
+        "status": "MEASURED",
+        "median_us": 177075.10375976562,
+        "host_gap_ratio": 3.1780462568215864e-6,
+        "bw_gbs": 0.06143707256983622,
+        "tflops": 0.0018949265756479606,
+        "mbu": 0.003932813703026525,
+        "mfu": 1.0
+      },
+      {
+        "op": "OP-A1",
+        "shape_name": "decode_m32_oproj_fp8",
+        "regime": "memory",
+        "status": "MEASURED",
+        "median_us": 2822437.01171875,
+        "host_gap_ratio": 9.042917285370484e-7,
+        "bw_gbs": 0.002043692020778669,
+        "tflops": 0.00011888460879970784,
+        "mbu": 0.00013082426697574246,
+        "mfu": 1.0
+      },
+      {
+        "op": "OP-A1",
+        "shape_name": "decode_m8_lmhead_parity_bf16",
+        "regime": "memory",
+        "status": "MEASURED",
+        "median_us": 58761.90185546875,
+        "host_gap_ratio": 0.00001003214556223334,
+        "bw_gbs": 0.22479871452238628,
+        "tflops": 0.0017844487106273143,
+        "mbu": 0.014390195169072091,
+        "mfu": 1.0
+      },
+      {
+        "op": "OP-A1",
+        "shape_name": "decode_m8_lmhead_parity_fp8",
+        "regime": "memory",
+        "status": "MEASURED",
+        "median_us": 895597.5952148438,
+        "host_gap_ratio": 1.755197229706163e-6,
+        "bw_gbs": 0.007616277708253214,
+        "tflops": 0.00011708115403642397,
+        "mbu": 0.00048754603831465646,
+        "mfu": 0.9966917166360978
+      },
+      {
+        "op": "OP-B1",
+        "shape_name": "rmsnorm_m1_d5120_bf16",
+        "regime": "memory",
+        "status": "MEASURED",
+        "median_us": 15.558999963104725,
+        "host_gap_ratio": 0.004470459494995324,
+        "bw_gbs": 1.9744199545502132,
+        "tflops": 0.0,
+        "mbu": 0.12638990641940978,
+        "mfu": 0.0
+      },
+      {
+        "op": "OP-B1",
+        "shape_name": "rmsnorm_m32_d5120_fp8_resid",
+        "regime": "memory",
+        "status": "MEASURED",
+        "median_us": 3806.684970855713,
+        "host_gap_ratio": 0.000029344980812909256,
+        "bw_gbs": 0.39139566615229465,
+        "tflops": 0.0,
+        "mbu": 0.02505468074506993,
+        "mfu": 0.0
+      },
+      {
+        "op": "OP-B1",
+        "shape_name": "rmsnorm_m32_d1280_fp8",
+        "regime": "memory",
+        "status": "MEASURED",
+        "median_us": 883.9349746704102,
+        "host_gap_ratio": 0.000056021701740072726,
+        "bw_gbs": 0.23603546185939175,
+        "tflops": 0.0,
+        "mbu": 0.015109500826974138,
+        "mfu": 0.0
+      },
+      {
+        "op": "OP-B1",
+        "shape_name": "rmsnorm_m192_d512_bf16",
+        "regime": "memory",
+        "status": "MEASURED",
+        "median_us": 303.0500113964081,
+        "host_gap_ratio": 0.0002671476782961534,
+        "bw_gbs": 1.3009073920947978,
+        "tflops": 0.0,
+        "mbu": 0.08327588219935525,
+        "mfu": 0.0
+      }
+    ]
+  },
+  "overall_pass": true
+}

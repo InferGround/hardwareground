@@ -1,0 +1,1472 @@
+//! Shared deterministic input generators and device execution helpers for all
+//! Phase 0 (`RT-01..05`) and Phase 1 (`OP-A1..A5`, `OP-B1..B5`) operations.
+
+use anyhow::{bail, Result};
+use hg_abi_sys::*;
+use std::ffi::CString;
+use std::ptr;
+
+use crate::math::{
+    bf16_bytes_to_f32, bf16_to_f32, bytes_to_i32_vec, e4m3_to_f32, f32_bytes_to_f32,
+    f32_slice_to_bytes, f32_to_bf16, fp8_e4m3_bytes_to_f32, i32_slice_to_bytes, sha256_bytes,
+    u16_slice_to_bytes, ue8m0_to_f32, Rng,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpId {
+    Rt01,
+    Rt02,
+    Rt03,
+    Rt04,
+    Rt05,
+    OpA1,
+    OpA2,
+    OpA3,
+    OpA4,
+    OpA5,
+    OpB1,
+    OpB2,
+    OpB3,
+    OpB4,
+    OpB5,
+}
+
+impl OpId {
+    pub fn all() -> Vec<OpId> {
+        vec![
+            Self::Rt01,
+            Self::Rt02,
+            Self::Rt03,
+            Self::Rt04,
+            Self::Rt05,
+            Self::OpA1,
+            Self::OpA2,
+            Self::OpA3,
+            Self::OpA4,
+            Self::OpA5,
+            Self::OpB1,
+            Self::OpB2,
+            Self::OpB3,
+            Self::OpB4,
+            Self::OpB5,
+        ]
+    }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Rt01 => "RT-01",
+            Self::Rt02 => "RT-02",
+            Self::Rt03 => "RT-03",
+            Self::Rt04 => "RT-04",
+            Self::Rt05 => "RT-05",
+            Self::OpA1 => "OP-A1",
+            Self::OpA2 => "OP-A2",
+            Self::OpA3 => "OP-A3",
+            Self::OpA4 => "OP-A4",
+            Self::OpA5 => "OP-A5",
+            Self::OpB1 => "OP-B1",
+            Self::OpB2 => "OP-B2",
+            Self::OpB3 => "OP-B3",
+            Self::OpB4 => "OP-B4",
+            Self::OpB5 => "OP-B5",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        let norm = s.trim().to_ascii_lowercase().replace(['-', '_'], "");
+        match norm.as_str() {
+            "rt01" => Ok(Self::Rt01),
+            "rt02" => Ok(Self::Rt02),
+            "rt03" => Ok(Self::Rt03),
+            "rt04" => Ok(Self::Rt04),
+            "rt05" => Ok(Self::Rt05),
+            "opa1" => Ok(Self::OpA1),
+            "opa2" => Ok(Self::OpA2),
+            "opa3" => Ok(Self::OpA3),
+            "opa4" => Ok(Self::OpA4),
+            "opa5" => Ok(Self::OpA5),
+            "opb1" => Ok(Self::OpB1),
+            "opb2" => Ok(Self::OpB2),
+            "opb3" => Ok(Self::OpB3),
+            "opb4" => Ok(Self::OpB4),
+            "opb5" => Ok(Self::OpB5),
+            _ => bail!("unknown op selector: {}", s),
+        }
+    }
+}
+
+pub fn dtype_bytes(dtype: i32) -> usize {
+    match dtype {
+        HG_F32 | HG_I32 | HG_U32 => 4,
+        HG_BF16 | HG_FP16 => 2,
+        HG_I64 | HG_U64 => 8,
+        _ => 1,
+    }
+}
+
+/// Optional repacked weight holder keeping RAII buffers alive for the duration of a call.
+pub struct RepackedWeight<'a> {
+    pub tensor: HgTensor,
+    pub _data_buf: DeviceBuffer<'a>,
+    pub _scale_buf: Option<DeviceBuffer<'a>>,
+}
+
+pub fn maybe_repack_weight<'a>(
+    backend: &'a LoadedBackend,
+    src: &HgTensor,
+    op_kind: i32,
+    stream: &Stream<'a>,
+) -> Result<Option<RepackedWeight<'a>>> {
+    let Some(qfn) = backend.vt().weight_repack_query else {
+        return Ok(None);
+    };
+    let Some(rfn) = backend.vt().weight_repack else {
+        return Ok(None);
+    };
+    let mut data_bytes = 0usize;
+    let mut scale_bytes = 0usize;
+    let mut layout_tag = 0i32;
+    let mut scale_layout_tag = 0i32;
+    let mut tmpl = HgTensor::default();
+    let rc = unsafe {
+        qfn(
+            src,
+            op_kind,
+            &mut data_bytes,
+            &mut scale_bytes,
+            &mut layout_tag,
+            &mut scale_layout_tag,
+            &mut tmpl,
+        )
+    };
+    backend.check(rc, "weight_repack_query")?;
+    if layout_tag == src.layout_tag && scale_layout_tag == src.scale_layout_tag {
+        return Ok(None);
+    }
+    let dbuf = backend.malloc(data_bytes.max(16))?;
+    let sbuf = if scale_bytes > 0 {
+        Some(backend.malloc(scale_bytes)?)
+    } else {
+        None
+    };
+    let mut dst = tmpl;
+    dst.data = dbuf.ptr;
+    dst.scale_data = sbuf.as_ref().map_or(ptr::null_mut(), |b| b.ptr);
+    let rc = unsafe { rfn(src, &mut dst, op_kind, stream.ptr) };
+    backend.check(rc, "weight_repack")?;
+    stream.sync()?;
+    Ok(Some(RepackedWeight {
+        tensor: dst,
+        _data_buf: dbuf,
+        _scale_buf: sbuf,
+    }))
+}
+
+pub struct GemmNtFixture {
+    pub m: i64,
+    pub n: i64,
+    pub k: i64,
+    pub is_fp8: bool,
+    pub a_bytes: Vec<u8>,
+    pub sfa_bytes: Vec<u8>,
+    pub b_bytes: Vec<u8>,
+    pub sfb_bytes: Vec<u8>,
+}
+
+impl GemmNtFixture {
+    pub fn generate(m: i64, n: i64, k: i64, is_fp8: bool, seed: u64) -> Self {
+        let mut rng = Rng::new(seed);
+        let a_len = (m * k) as usize;
+        let b_len = (n * k) as usize;
+        if is_fp8 {
+            let a_bytes: Vec<u8> = (0..a_len).map(|_| rng.next_e4m3_bounded(-1.5, 1.5)).collect();
+            let b_bytes: Vec<u8> = (0..b_len).map(|_| rng.next_e4m3_bounded(-1.5, 1.5)).collect();
+            let kb = (k / 32) as usize;
+            let nb = ((n + 31) / 32) as usize;
+            let sfa_bytes: Vec<u8> = (0..(m as usize) * kb).map(|_| rng.next_ue8m0(-3, 2)).collect();
+            let sfb_bytes: Vec<u8> = (0..nb * kb).map(|_| rng.next_ue8m0(-3, 2)).collect();
+            Self {
+                m,
+                n,
+                k,
+                is_fp8,
+                a_bytes,
+                sfa_bytes,
+                b_bytes,
+                sfb_bytes,
+            }
+        } else {
+            let a_vals: Vec<u16> = (0..a_len).map(|_| rng.next_bf16(-1.0, 1.0)).collect();
+            let b_vals: Vec<u16> = (0..b_len).map(|_| rng.next_bf16(-1.0, 1.0)).collect();
+            Self {
+                m,
+                n,
+                k,
+                is_fp8,
+                a_bytes: u16_slice_to_bytes(&a_vals),
+                sfa_bytes: Vec::new(),
+                b_bytes: u16_slice_to_bytes(&b_vals),
+                sfb_bytes: Vec::new(),
+            }
+        }
+    }
+
+    pub fn run_on_backend(&self, backend: &LoadedBackend, use_repack: bool) -> Result<(Vec<u8>, String)> {
+        let stream = backend.stream_create()?;
+        let a_buf = backend.malloc(self.a_bytes.len())?;
+        let b_buf = backend.malloc(self.b_bytes.len())?;
+        let d_elems = (self.m * self.n) as usize;
+        let d_buf = backend.malloc(d_elems * 2)?;
+        backend.memcpy_h2d_sync(&a_buf, &self.a_bytes, &stream)?;
+        backend.memcpy_h2d_sync(&b_buf, &self.b_bytes, &stream)?;
+        backend.zero_device_buf(&d_buf, &stream)?;
+
+        let sfa_buf = if self.is_fp8 {
+            let buf = backend.malloc(self.sfa_bytes.len())?;
+            backend.memcpy_h2d_sync(&buf, &self.sfa_bytes, &stream)?;
+            Some(buf)
+        } else {
+            None
+        };
+        let sfb_buf = if self.is_fp8 {
+            let buf = backend.malloc(self.sfb_bytes.len())?;
+            backend.memcpy_h2d_sync(&buf, &self.sfb_bytes, &stream)?;
+            Some(buf)
+        } else {
+            None
+        };
+
+        let dtype = if self.is_fp8 { HG_FP8_E4M3 } else { HG_BF16 };
+        let mut ta = HgTensor::row_major_2d(a_buf.ptr, self.m, self.k, dtype);
+        let mut tb = HgTensor::row_major_2d(b_buf.ptr, self.n, self.k, dtype);
+        if self.is_fp8 {
+            ta.scale_data = sfa_buf.as_ref().unwrap().ptr;
+            ta.scale_ndim = 2;
+            ta.scale_dtype = HG_UE8M0;
+            ta.scale_shape[0] = self.m;
+            ta.scale_shape[1] = self.k / 32;
+            ta.scale_stride[0] = self.k / 32;
+            ta.scale_stride[1] = 1;
+
+            tb.scale_data = sfb_buf.as_ref().unwrap().ptr;
+            tb.scale_ndim = 2;
+            tb.scale_dtype = HG_UE8M0;
+            tb.scale_shape[0] = (self.n + 31) / 32;
+            tb.scale_shape[1] = self.k / 32;
+            tb.scale_stride[0] = self.k / 32;
+            tb.scale_stride[1] = 1;
+        }
+        let mut td = HgTensor::row_major_2d(d_buf.ptr, self.m, self.n, HG_BF16);
+
+        let repacked = if use_repack {
+            maybe_repack_weight(backend, &tb, HG_OP_GEMM_NT, &stream)?
+        } else {
+            None
+        };
+        let b_arg = repacked.as_ref().map_or(&tb, |r| &r.tensor);
+
+        let ws_fn = backend
+            .vt()
+            .gemm_nt_workspace
+            .ok_or_else(|| anyhow::anyhow!("gemm_nt_workspace is NULL"))?;
+        let run_fn = backend
+            .vt()
+            .gemm_nt
+            .ok_or_else(|| anyhow::anyhow!("gemm_nt is NULL"))?;
+        let mut ws_bytes = 0usize;
+        backend.check(
+            unsafe { ws_fn(&ta, b_arg, &td, &mut ws_bytes) },
+            "gemm_nt_workspace",
+        )?;
+        let ws = backend.malloc(ws_bytes)?;
+        backend.check(
+            unsafe { run_fn(&ta, b_arg, &mut td, ws.ptr, ws.bytes, stream.ptr) },
+            "gemm_nt",
+        )?;
+        stream.sync()?;
+
+        let mut out = vec![0u8; d_elems * 2];
+        backend.memcpy_d2h_sync(&mut out, &d_buf, &stream)?;
+        let hash = sha256_bytes(&out);
+        Ok((out, hash))
+    }
+}
+
+pub struct RmsNormFixture {
+    pub m: i64,
+    pub d: i64,
+    pub group_size: i32,
+    pub do_quant: bool,
+    pub has_residual: bool,
+    pub eps: f32,
+    pub x_u16: Vec<u16>,
+    pub w_u16: Vec<u16>,
+    pub res_u16: Vec<u16>,
+}
+
+impl RmsNormFixture {
+    pub fn generate(m: i64, d: i64, group_size: i32, do_quant: bool, has_residual: bool, eps: f32, seed: u64) -> Self {
+        let mut rng = Rng::new(seed);
+        let len = (m * d) as usize;
+        let x_u16: Vec<u16> = (0..len).map(|_| rng.next_bf16(-2.0, 2.0)).collect();
+        let w_u16: Vec<u16> = (0..d as usize).map(|_| rng.next_bf16(0.5, 1.5)).collect();
+        let res_u16 = if has_residual {
+            (0..len).map(|_| rng.next_bf16(-1.0, 1.0)).collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            m,
+            d,
+            group_size,
+            do_quant,
+            has_residual,
+            eps,
+            x_u16,
+            w_u16,
+            res_u16,
+        }
+    }
+
+    pub fn run_on_backend(&self, backend: &LoadedBackend) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, String)> {
+        let stream = backend.stream_create()?;
+        let x_bytes = u16_slice_to_bytes(&self.x_u16);
+        let w_bytes = u16_slice_to_bytes(&self.w_u16);
+        let x_buf = backend.malloc(x_bytes.len())?;
+        let w_buf = backend.malloc(w_bytes.len())?;
+        backend.memcpy_h2d_sync(&x_buf, &x_bytes, &stream)?;
+        backend.memcpy_h2d_sync(&w_buf, &w_bytes, &stream)?;
+
+        let res_buf = if self.has_residual {
+            let rb = u16_slice_to_bytes(&self.res_u16);
+            let b = backend.malloc(rb.len())?;
+            backend.memcpy_h2d_sync(&b, &rb, &stream)?;
+            Some(b)
+        } else {
+            None
+        };
+        let res_out_buf = if self.has_residual {
+            let b = backend.malloc(x_bytes.len())?;
+            backend.zero_device_buf(&b, &stream)?;
+            Some(b)
+        } else {
+            None
+        };
+        let y_origin_buf = if self.do_quant {
+            let b = backend.malloc(x_bytes.len())?;
+            backend.zero_device_buf(&b, &stream)?;
+            Some(b)
+        } else {
+            None
+        };
+
+        let y_bytes_len = if self.do_quant {
+            (self.m * self.d) as usize
+        } else {
+            (self.m * self.d * 2) as usize
+        };
+        let y_buf = backend.malloc(y_bytes_len)?;
+        backend.zero_device_buf(&y_buf, &stream)?;
+
+        let groups = (self.d / (self.group_size as i64)) as usize;
+        let sf_len = if self.do_quant {
+            (self.m as usize) * groups
+        } else {
+            0
+        };
+        let sf_buf = if self.do_quant {
+            let b = backend.malloc(sf_len)?;
+            backend.zero_device_buf(&b, &stream)?;
+            Some(b)
+        } else {
+            None
+        };
+
+        let tx = HgTensor::row_major_2d(x_buf.ptr, self.m, self.d, HG_BF16);
+        let tw = HgTensor::row_major_1d(w_buf.ptr, self.d, HG_BF16);
+        let tres = res_buf
+            .as_ref()
+            .map(|b| HgTensor::row_major_2d(b.ptr, self.m, self.d, HG_BF16));
+        let mut tres_out = res_out_buf
+            .as_ref()
+            .map(|b| HgTensor::row_major_2d(b.ptr, self.m, self.d, HG_BF16));
+        let mut ty_orig = y_origin_buf
+            .as_ref()
+            .map(|b| HgTensor::row_major_2d(b.ptr, self.m, self.d, HG_BF16));
+
+        let mut ty = HgTensor::row_major_2d(
+            y_buf.ptr,
+            self.m,
+            self.d,
+            if self.do_quant { HG_FP8_E4M3 } else { HG_BF16 },
+        );
+        if self.do_quant {
+            ty.scale_data = sf_buf.as_ref().unwrap().ptr;
+            ty.scale_ndim = 2;
+            ty.scale_dtype = HG_UE8M0;
+            ty.scale_shape[0] = self.m;
+            ty.scale_shape[1] = groups as i64;
+            ty.scale_stride[0] = groups as i64;
+            ty.scale_stride[1] = 1;
+            ty.scale_layout_tag = HG_LAYOUT_ROW_MAJOR;
+        }
+
+        let args = HgRmsnormQuantArgs {
+            x: &tx,
+            w: &tw,
+            residual: tres.as_ref().map_or(ptr::null(), |t| t as *const HgTensor),
+            y: &mut ty,
+            residual_out: tres_out
+                .as_mut()
+                .map_or(ptr::null_mut(), |t| t as *mut HgTensor),
+            y_origin: ty_orig
+                .as_mut()
+                .map_or(ptr::null_mut(), |t| t as *mut HgTensor),
+            eps: self.eps,
+            out_scale: 1.0,
+            group_size: if self.do_quant { self.group_size } else { 0 },
+            round_sf_ue8m0: 1,
+        };
+
+        let ws_fn = backend
+            .vt()
+            .rmsnorm_quant_workspace
+            .ok_or_else(|| anyhow::anyhow!("rmsnorm_quant_workspace is NULL"))?;
+        let run_fn = backend
+            .vt()
+            .rmsnorm_quant
+            .ok_or_else(|| anyhow::anyhow!("rmsnorm_quant is NULL"))?;
+        let mut ws_bytes = 0usize;
+        backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "rmsnorm_quant_workspace")?;
+        let ws = backend.malloc(ws_bytes)?;
+        backend.check(
+            unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) },
+            "rmsnorm_quant",
+        )?;
+        stream.sync()?;
+
+        let mut y_out = vec![0u8; y_bytes_len];
+        backend.memcpy_d2h_sync(&mut y_out, &y_buf, &stream)?;
+        let mut sf_out = vec![0u8; sf_len];
+        if let Some(ref sb) = sf_buf {
+            backend.memcpy_d2h_sync(&mut sf_out, sb, &stream)?;
+        }
+        let mut orig_out = if self.do_quant {
+            vec![0u8; x_bytes.len()]
+        } else {
+            Vec::new()
+        };
+        if let Some(ref ob) = y_origin_buf {
+            backend.memcpy_d2h_sync(&mut orig_out, ob, &stream)?;
+        }
+
+        let mut all_bytes = y_out.clone();
+        all_bytes.extend_from_slice(&sf_out);
+        let hash = sha256_bytes(&all_bytes);
+        Ok((y_out, sf_out, orig_out, hash))
+    }
+
+    /// Reconstructs FP32 values from either BF16 or FP8+UE8M0 output.
+    pub fn dequant_output(&self, y_bytes: &[u8], sf_bytes: &[u8]) -> Vec<f32> {
+        if !self.do_quant {
+            return bf16_bytes_to_f32(y_bytes);
+        }
+        let raw = fp8_e4m3_bytes_to_f32(y_bytes);
+        let gs = self.group_size as usize;
+        let groups = (self.d as usize) / gs;
+        let mut out = vec![0.0f32; raw.len()];
+        for row in 0..(self.m as usize) {
+            for g in 0..groups {
+                let s = ue8m0_to_f32(sf_bytes[row * groups + g]);
+                for c in 0..gs {
+                    let idx = row * (self.d as usize) + g * gs + c;
+                    out[idx] = raw[idx] * s;
+                }
+            }
+        }
+        out
+    }
+}
+
+pub fn make_moe_fixture(
+    num_experts: i64,
+    total_tokens: i64,
+    hidden: i64,
+    intermediate: i64,
+    seed: u64,
+) -> (Vec<u16>, Vec<u16>, Vec<u16>, Vec<i32>) {
+    let mut rng = Rng::new(seed);
+    let x: Vec<u16> = (0..(total_tokens * hidden) as usize)
+        .map(|_| rng.next_bf16(-0.8, 0.8))
+        .collect();
+    let w1: Vec<u16> = (0..(num_experts * 2 * intermediate * hidden) as usize)
+        .map(|_| rng.next_bf16(-0.5, 0.5))
+        .collect();
+    let w2: Vec<u16> = (0..(num_experts * hidden * intermediate) as usize)
+        .map(|_| rng.next_bf16(-0.5, 0.5))
+        .collect();
+    let mut offsets = vec![0i32; (num_experts + 1) as usize];
+    let mut cur = 0i32;
+    for e in 0..(num_experts as usize) {
+        let take = if e < (total_tokens as usize) { 1 } else { 0 };
+        offsets[e] = cur;
+        cur += take;
+    }
+    offsets[num_experts as usize] = total_tokens as i32;
+    // Distribute remaining tokens on expert 0 if total_tokens > num_experts
+    if total_tokens > num_experts {
+        let extra = (total_tokens - num_experts) as i32;
+        for e in 1..=(num_experts as usize) {
+            offsets[e] += extra;
+        }
+    }
+    (x, w1, w2, offsets)
+}
+
+pub fn run_moe_on_backend(
+    backend: &LoadedBackend,
+    num_experts: i64,
+    total_tokens: i64,
+    hidden: i64,
+    intermediate: i64,
+    x: &[u16],
+    w1: &[u16],
+    w2: &[u16],
+    offsets: &[i32],
+) -> Result<(Vec<u8>, String)> {
+    let stream = backend.stream_create()?;
+    let xb = u16_slice_to_bytes(x);
+    let w1b = u16_slice_to_bytes(w1);
+    let w2b = u16_slice_to_bytes(w2);
+    let ob = i32_slice_to_bytes(offsets);
+
+    let x_buf = backend.malloc(xb.len())?;
+    let w1_buf = backend.malloc(w1b.len())?;
+    let w2_buf = backend.malloc(w2b.len())?;
+    let off_buf = backend.malloc(ob.len())?;
+    let out_buf = backend.malloc(xb.len())?;
+    backend.memcpy_h2d_sync(&x_buf, &xb, &stream)?;
+    backend.memcpy_h2d_sync(&w1_buf, &w1b, &stream)?;
+    backend.memcpy_h2d_sync(&w2_buf, &w2b, &stream)?;
+    backend.memcpy_h2d_sync(&off_buf, &ob, &stream)?;
+    backend.zero_device_buf(&out_buf, &stream)?;
+
+    let tx = HgTensor::row_major_2d(x_buf.ptr, total_tokens, hidden, HG_BF16);
+    let tw1 = HgTensor::row_major_3d(w1_buf.ptr, num_experts, 2 * intermediate, hidden, HG_BF16);
+    let tw2 = HgTensor::row_major_3d(w2_buf.ptr, num_experts, hidden, intermediate, HG_BF16);
+    let toff = HgTensor::row_major_1d(off_buf.ptr, num_experts + 1, HG_I32);
+    let mut tout = HgTensor::row_major_2d(out_buf.ptr, total_tokens, hidden, HG_BF16);
+
+    let ws_fn = backend
+        .vt()
+        .moe_grouped_gemm_workspace
+        .ok_or_else(|| anyhow::anyhow!("moe_grouped_gemm_workspace is NULL"))?;
+    let run_fn = backend
+        .vt()
+        .moe_grouped_gemm
+        .ok_or_else(|| anyhow::anyhow!("moe_grouped_gemm is NULL"))?;
+    let mut ws_bytes = 0usize;
+    backend.check(
+        unsafe { ws_fn(&tx, &tw1, &tw2, &toff, &tout, &mut ws_bytes) },
+        "moe_grouped_gemm_workspace",
+    )?;
+    let ws = backend.malloc(ws_bytes)?;
+    backend.check(
+        unsafe { run_fn(&tx, &tw1, &tw2, &toff, &mut tout, 10.0, ws.ptr, ws.bytes, stream.ptr) },
+        "moe_grouped_gemm",
+    )?;
+    stream.sync()?;
+
+    let mut out = vec![0u8; xb.len()];
+    backend.memcpy_d2h_sync(&mut out, &out_buf, &stream)?;
+    let hash = sha256_bytes(&out);
+    Ok((out, hash))
+}
+
+pub fn run_mla_on_backend(
+    backend: &LoadedBackend,
+    is_decode: bool,
+    batch: i64,
+    seq_q: i64,
+    seq_kv: i64,
+    n_heads: i64,
+    head_dim: i64,
+    rope_dim: i64,
+    topk: i64,
+    seed: u64,
+) -> Result<(Vec<u8>, String)> {
+    let mut rng = Rng::new(seed);
+    let total_q = batch * seq_q;
+    let q_vals: Vec<u16> = (0..(total_q * n_heads * head_dim) as usize)
+        .map(|_| rng.next_bf16(-0.7, 0.7))
+        .collect();
+    let kv_vals: Vec<u16> = (0..(seq_kv * head_dim) as usize)
+        .map(|_| rng.next_bf16(-0.7, 0.7))
+        .collect();
+    let eff_topk = topk.min(seq_kv);
+    let mut indices = vec![-1i32; (total_q * eff_topk) as usize];
+    for q in 0..(total_q as usize) {
+        for k in 0..(eff_topk as usize) {
+            indices[q * (eff_topk as usize) + k] = ((q * 7 + k) % (seq_kv as usize)) as i32;
+        }
+    }
+    let positions: Vec<i32> = (0..total_q).map(|i| (i % seq_kv) as i32).collect();
+    let max_pos = seq_kv.max(64);
+    let mut cos_sin = vec![0.0f32; (max_pos * rope_dim) as usize];
+    for p in 0..(max_pos as usize) {
+        let half = (rope_dim / 2) as usize;
+        for j in 0..half {
+            let theta = (p as f32) / 10000.0f32.powf((2 * j) as f32 / (rope_dim as f32));
+            cos_sin[p * (rope_dim as usize) + j] = theta.cos();
+            cos_sin[p * (rope_dim as usize) + half + j] = theta.sin();
+        }
+    }
+
+    let stream = backend.stream_create()?;
+    let qb = u16_slice_to_bytes(&q_vals);
+    let kvb = u16_slice_to_bytes(&kv_vals);
+    let idxb = i32_slice_to_bytes(&indices);
+    let posb = i32_slice_to_bytes(&positions);
+    let csb = f32_slice_to_bytes(&cos_sin);
+
+    let q_buf = backend.malloc(qb.len())?;
+    let kv_buf = backend.malloc(kvb.len())?;
+    let idx_buf = backend.malloc(idxb.len())?;
+    let pos_buf = backend.malloc(posb.len())?;
+    let cs_buf = backend.malloc(csb.len())?;
+    let out_buf = backend.malloc(qb.len())?;
+
+    backend.memcpy_h2d_sync(&q_buf, &qb, &stream)?;
+    backend.memcpy_h2d_sync(&kv_buf, &kvb, &stream)?;
+    backend.memcpy_h2d_sync(&idx_buf, &idxb, &stream)?;
+    backend.memcpy_h2d_sync(&pos_buf, &posb, &stream)?;
+    backend.memcpy_h2d_sync(&cs_buf, &csb, &stream)?;
+    backend.zero_device_buf(&out_buf, &stream)?;
+
+    let tq = HgTensor::row_major_3d(q_buf.ptr, total_q, n_heads, head_dim, HG_BF16);
+    let tkv = HgTensor::row_major_3d(kv_buf.ptr, seq_kv, 1, head_dim, HG_BF16);
+    let tidx = HgTensor::row_major_3d(idx_buf.ptr, total_q, 1, eff_topk, HG_I32);
+    let tpos = HgTensor::row_major_1d(pos_buf.ptr, total_q, HG_I32);
+    let tcs = HgTensor::row_major_2d(cs_buf.ptr, max_pos, rope_dim, HG_F32);
+    let mut tout = HgTensor::row_major_3d(out_buf.ptr, total_q, n_heads, head_dim, HG_BF16);
+
+    let args = HgMlaArgs {
+        q: &tq,
+        kv: &tkv,
+        indices: &tidx,
+        topk_length: ptr::null(),
+        page_table: ptr::null(),
+        seq_lens: ptr::null(),
+        cu_seqlens_q: ptr::null(),
+        token_positions: &tpos,
+        cos_sin_cache: &tcs,
+        attn_sink: ptr::null(),
+        out: &mut tout,
+        softmax_lse: ptr::null_mut(),
+        sm_scale: 1.0f32 / (head_dim as f32).sqrt(),
+        rms_norm_eps: 1.0e-20,
+        enable_q_norm: 1,
+        sliding_window: 128,
+        rope_dim: rope_dim as i32,
+        is_causal: 1,
+        is_decode: if is_decode { 1 } else { 0 },
+        reserved: 0,
+    };
+
+    let (ws_fn, run_fn, name) = if is_decode {
+        (
+            backend
+                .vt()
+                .mla_decode_workspace
+                .ok_or_else(|| anyhow::anyhow!("mla_decode_workspace is NULL"))?,
+            backend
+                .vt()
+                .mla_decode
+                .ok_or_else(|| anyhow::anyhow!("mla_decode is NULL"))?,
+            "mla_decode",
+        )
+    } else {
+        (
+            backend
+                .vt()
+                .mla_prefill_workspace
+                .ok_or_else(|| anyhow::anyhow!("mla_prefill_workspace is NULL"))?,
+            backend
+                .vt()
+                .mla_prefill
+                .ok_or_else(|| anyhow::anyhow!("mla_prefill is NULL"))?,
+            "mla_prefill",
+        )
+    };
+    let mut ws_bytes = 0usize;
+    backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, name)?;
+    let ws = backend.malloc(ws_bytes)?;
+    backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, name)?;
+    stream.sync()?;
+
+    let mut out = vec![0u8; qb.len()];
+    backend.memcpy_d2h_sync(&mut out, &out_buf, &stream)?;
+    let hash = sha256_bytes(&out);
+    Ok((out, hash))
+}
+
+pub fn run_indexer_on_backend(
+    backend: &LoadedBackend,
+    seq_q: i64,
+    seq_kv: i64,
+    n_heads: i64,
+    head_dim: i64,
+    topk: i64,
+    seed: u64,
+) -> Result<(Vec<i32>, Vec<u8>, String)> {
+    let mut rng = Rng::new(seed);
+    let q_vals: Vec<u16> = (0..(seq_q * n_heads * head_dim) as usize)
+        .map(|_| rng.next_bf16(-1.0, 1.0))
+        .collect();
+    let k_vals: Vec<u16> = (0..(seq_kv * head_dim) as usize)
+        .map(|_| rng.next_bf16(-1.0, 1.0))
+        .collect();
+    let w_vals: Vec<u16> = (0..(seq_q * n_heads) as usize)
+        .map(|_| rng.next_bf16(0.2, 1.2))
+        .collect();
+    let starts = vec![0i32; seq_q as usize];
+    let ends = vec![seq_kv as i32; seq_q as usize];
+
+    let stream = backend.stream_create()?;
+    let qb = u16_slice_to_bytes(&q_vals);
+    let kb = u16_slice_to_bytes(&k_vals);
+    let wb = u16_slice_to_bytes(&w_vals);
+    let sb = i32_slice_to_bytes(&starts);
+    let eb = i32_slice_to_bytes(&ends);
+
+    let q_buf = backend.malloc(qb.len())?;
+    let k_buf = backend.malloc(kb.len())?;
+    let w_buf = backend.malloc(wb.len())?;
+    let s_buf = backend.malloc(sb.len())?;
+    let e_buf = backend.malloc(eb.len())?;
+    let scores_buf = backend.malloc((seq_q * seq_kv * 2) as usize)?;
+    let topk_buf = backend.malloc((seq_q * topk * 4) as usize)?;
+
+    backend.memcpy_h2d_sync(&q_buf, &qb, &stream)?;
+    backend.memcpy_h2d_sync(&k_buf, &kb, &stream)?;
+    backend.memcpy_h2d_sync(&w_buf, &wb, &stream)?;
+    backend.memcpy_h2d_sync(&s_buf, &sb, &stream)?;
+    backend.memcpy_h2d_sync(&e_buf, &eb, &stream)?;
+    backend.zero_device_buf(&scores_buf, &stream)?;
+    backend.zero_device_buf(&topk_buf, &stream)?;
+
+    let tq = HgTensor::row_major_3d(q_buf.ptr, seq_q, n_heads, head_dim, HG_BF16);
+    let tk = HgTensor::row_major_2d(k_buf.ptr, seq_kv, head_dim, HG_BF16);
+    let tw = HgTensor::row_major_2d(w_buf.ptr, seq_q, n_heads, HG_BF16);
+    let ts = HgTensor::row_major_1d(s_buf.ptr, seq_q, HG_I32);
+    let te = HgTensor::row_major_1d(e_buf.ptr, seq_q, HG_I32);
+    let mut tscores = HgTensor::row_major_2d(scores_buf.ptr, seq_q, seq_kv, HG_BF16);
+    let mut ttopk = HgTensor::row_major_2d(topk_buf.ptr, seq_q, topk, HG_I32);
+
+    let args = HgIndexerArgs {
+        q: &tq,
+        k: &tk,
+        weights: &tw,
+        cu_seq_len_k_start: &ts,
+        cu_seq_len_k_end: &te,
+        scores: &mut tscores,
+        topk_indices: &mut ttopk,
+        top_k: topk as i32,
+        reserved: 0,
+        softmax_scale: 1.0f32 / (head_dim as f32).sqrt(),
+        head_scale: 1.0f32 / (n_heads as f32).sqrt(),
+    };
+
+    let ws_fn = backend
+        .vt()
+        .indexer_topk_workspace
+        .ok_or_else(|| anyhow::anyhow!("indexer_topk_workspace is NULL"))?;
+    let run_fn = backend
+        .vt()
+        .indexer_topk
+        .ok_or_else(|| anyhow::anyhow!("indexer_topk is NULL"))?;
+    let mut ws_bytes = 0usize;
+    backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "indexer_topk_workspace")?;
+    let ws = backend.malloc(ws_bytes)?;
+    backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "indexer_topk")?;
+    stream.sync()?;
+
+    let mut topk_raw = vec![0u8; (seq_q * topk * 4) as usize];
+    let mut scores_raw = vec![0u8; (seq_q * seq_kv * 2) as usize];
+    backend.memcpy_d2h_sync(&mut topk_raw, &topk_buf, &stream)?;
+    backend.memcpy_d2h_sync(&mut scores_raw, &scores_buf, &stream)?;
+    let hash = sha256_bytes(&topk_raw);
+    Ok((bytes_to_i32_vec(&topk_raw), scores_raw, hash))
+}
+
+pub fn run_ep_single_rank_on_backend(
+    backend: &LoadedBackend,
+    tag: &str,
+    ranks: i32,
+    rank: i32,
+    tokens_per_rank: i64,
+    hidden: i64,
+    num_experts: i64,
+    topk: i64,
+    rendezvous_dir: &str,
+    seed: u64,
+) -> Result<(Vec<f32>, String)> {
+    let ep_create = backend
+        .vt()
+        .ep_create
+        .ok_or_else(|| anyhow::anyhow!("ep_create is NULL"))?;
+    let ep_destroy = backend
+        .vt()
+        .ep_destroy
+        .ok_or_else(|| anyhow::anyhow!("ep_destroy is NULL"))?;
+    let ep_selftest = backend
+        .vt()
+        .ep_selftest
+        .ok_or_else(|| anyhow::anyhow!("ep_selftest is NULL"))?;
+    let disp_ws_fn = backend
+        .vt()
+        .ep_dispatch_workspace
+        .ok_or_else(|| anyhow::anyhow!("ep_dispatch_workspace is NULL"))?;
+    let disp_fn = backend
+        .vt()
+        .ep_dispatch
+        .ok_or_else(|| anyhow::anyhow!("ep_dispatch is NULL"))?;
+    let comb_ws_fn = backend
+        .vt()
+        .ep_combine_workspace
+        .ok_or_else(|| anyhow::anyhow!("ep_combine_workspace is NULL"))?;
+    let comb_fn = backend
+        .vt()
+        .ep_combine
+        .ok_or_else(|| anyhow::anyhow!("ep_combine is NULL"))?;
+
+    let c_dir = CString::new(rendezvous_dir)?;
+    let c_tag = CString::new(tag)?;
+    let cfg = HgEpConfig {
+        rendezvous_dir: c_dir.as_ptr(),
+        session_tag: c_tag.as_ptr(),
+        num_ranks: ranks,
+        rank,
+        device_id: if backend.caps.num_devices > 0 {
+            rank % backend.caps.num_devices
+        } else {
+            0
+        },
+        num_experts: num_experts as i32,
+        num_topk: topk as i32,
+        hidden: hidden as i32,
+        max_tokens_per_rank: tokens_per_rank as i32,
+        expert_alignment: 128,
+        timeout_ms: 30000,
+        reserved: 0,
+    };
+    let mut handle: HgEpHandle = ptr::null_mut();
+    backend.check(unsafe { ep_create(&cfg, &mut handle) }, "ep_create")?;
+
+    let res = (|| -> Result<(Vec<f32>, String)> {
+        backend.check(unsafe { ep_selftest(handle, 1) }, "ep_selftest")?;
+        let mut rng = Rng::new(seed ^ (rank as u64).wrapping_mul(131));
+        let x_f32: Vec<f32> = (0..(tokens_per_rank * hidden) as usize)
+            .map(|_| rng.next_f32(-1.0, 1.0))
+            .collect();
+        let mut topk_idx = vec![0i32; (tokens_per_rank * topk) as usize];
+        let mut topk_w = vec![0.0f32; (tokens_per_rank * topk) as usize];
+        for t in 0..(tokens_per_rank as usize) {
+            for s in 0..(topk as usize) {
+                topk_idx[t * (topk as usize) + s] =
+                    ((t * (topk as usize) + s + (rank as usize) * 7) % (num_experts as usize)) as i32;
+                topk_w[t * (topk as usize) + s] = 1.0 / (topk as f32);
+            }
+        }
+
+        let stream = backend.stream_create()?;
+        let xb = f32_slice_to_bytes(&x_f32);
+        let idxb = i32_slice_to_bytes(&topk_idx);
+        let wb = f32_slice_to_bytes(&topk_w);
+
+        let local_experts = (num_experts / (ranks as i64)) as usize;
+        let max_recv_rows = (ranks as usize) * (tokens_per_rank as usize) * (topk as usize)
+            + local_experts * 128;
+
+        let x_buf = backend.malloc(xb.len())?;
+        let idx_buf = backend.malloc(idxb.len())?;
+        let w_buf = backend.malloc(wb.len())?;
+        let recv_x_buf = backend.malloc(max_recv_rows * (hidden as usize) * 4)?;
+        let recv_idx_buf = backend.malloc(max_recv_rows * (topk as usize) * 4)?;
+        let counts_buf = backend.malloc(local_experts * 4)?;
+        let offs_buf = backend.malloc((local_experts + 1) * 4)?;
+        let out_buf = backend.malloc(xb.len())?;
+
+        backend.memcpy_h2d_sync(&x_buf, &xb, &stream)?;
+        backend.memcpy_h2d_sync(&idx_buf, &idxb, &stream)?;
+        backend.memcpy_h2d_sync(&w_buf, &wb, &stream)?;
+        backend.zero_device_buf(&out_buf, &stream)?;
+
+        let tx = HgTensor::row_major_2d(x_buf.ptr, tokens_per_rank, hidden, HG_F32);
+        let tidx = HgTensor::row_major_2d(idx_buf.ptr, tokens_per_rank, topk, HG_I32);
+        let tw = HgTensor::row_major_2d(w_buf.ptr, tokens_per_rank, topk, HG_F32);
+        let mut trecv_x = HgTensor::row_major_2d(recv_x_buf.ptr, max_recv_rows as i64, hidden, HG_F32);
+        let mut trecv_idx = HgTensor::row_major_2d(recv_idx_buf.ptr, max_recv_rows as i64, topk, HG_I32);
+        let mut tcounts = HgTensor::row_major_1d(counts_buf.ptr, local_experts as i64, HG_I32);
+        let mut toffs = HgTensor::row_major_1d(offs_buf.ptr, (local_experts + 1) as i64, HG_I32);
+        let mut tout = HgTensor::row_major_2d(out_buf.ptr, tokens_per_rank, hidden, HG_F32);
+
+        let mut ws_disp_bytes = 0usize;
+        backend.check(
+            unsafe { disp_ws_fn(handle, &tx, &tidx, &mut ws_disp_bytes) },
+            "ep_dispatch_workspace",
+        )?;
+        let ws_disp = backend.malloc(ws_disp_bytes)?;
+        backend.check(
+            unsafe {
+                disp_fn(
+                    handle,
+                    &tx,
+                    &tidx,
+                    &mut trecv_x,
+                    &mut trecv_idx,
+                    &mut tcounts,
+                    &mut toffs,
+                    ws_disp.ptr,
+                    ws_disp.bytes,
+                    stream.ptr,
+                )
+            },
+            "ep_dispatch",
+        )?;
+
+        let mut ws_comb_bytes = 0usize;
+        backend.check(
+            unsafe { comb_ws_fn(handle, &trecv_x, &tidx, &mut ws_comb_bytes) },
+            "ep_combine_workspace",
+        )?;
+        let ws_comb = backend.malloc(ws_comb_bytes)?;
+        backend.check(
+            unsafe {
+                comb_fn(
+                    handle,
+                    &trecv_x,
+                    &tidx,
+                    &tw,
+                    ptr::null(),
+                    &mut tout,
+                    ws_comb.ptr,
+                    ws_comb.bytes,
+                    stream.ptr,
+                )
+            },
+            "ep_combine",
+        )?;
+        stream.sync()?;
+
+        let mut out_raw = vec![0u8; xb.len()];
+        backend.memcpy_d2h_sync(&mut out_raw, &out_buf, &stream)?;
+        let hash = sha256_bytes(&out_raw);
+        let out_f32 = f32_bytes_to_f32(&out_raw);
+        // Identity check for weighted sum of replicated rows with weights summing to 1.0:
+        // combine(dispatch(x)) should closely match x!
+        let mut max_err = 0.0f32;
+        for (g, w) in out_f32.iter().zip(x_f32.iter()) {
+            let e = (g - w).abs();
+            if e > max_err {
+                max_err = e;
+            }
+        }
+        if max_err > 1e-4 {
+            bail!(
+                "EP round-trip identity check failed on rank {}: max_err={:.3e}",
+                rank,
+                max_err
+            );
+        }
+        Ok((out_f32, hash))
+    })();
+
+    unsafe {
+        let _ = ep_destroy(handle);
+    }
+    res
+}
+
+pub fn run_kv_norm_rope_on_backend(
+    backend: &LoadedBackend,
+    n: i64,
+    d: i64,
+    rope_dim: i32,
+    cast_back: i32,
+    seed: u64,
+) -> Result<(Vec<u8>, String)> {
+    let mut rng = Rng::new(seed);
+    let kv: Vec<u16> = (0..(n * d) as usize).map(|_| rng.next_bf16(-1.5, 1.5)).collect();
+    let w: Vec<u16> = (0..d as usize).map(|_| rng.next_bf16(0.5, 1.5)).collect();
+    let positions: Vec<i32> = (0..n).map(|i| (i * 3) as i32).collect();
+    let max_pos = (n * 3 + 16).max(64);
+    let mut cos_sin = vec![0.0f32; (max_pos * (rope_dim as i64)) as usize];
+    for p in 0..(max_pos as usize) {
+        let half = (rope_dim / 2) as usize;
+        for j in 0..half {
+            let theta = (p as f32) / 160000.0f32.powf((2 * j) as f32 / (rope_dim as f32));
+            cos_sin[p * (rope_dim as usize) + j] = theta.cos();
+            cos_sin[p * (rope_dim as usize) + half + j] = theta.sin();
+        }
+    }
+
+    let stream = backend.stream_create()?;
+    let kvb = u16_slice_to_bytes(&kv);
+    let wb = u16_slice_to_bytes(&w);
+    let posb = i32_slice_to_bytes(&positions);
+    let csb = f32_slice_to_bytes(&cos_sin);
+
+    let kv_buf = backend.malloc(kvb.len())?;
+    let w_buf = backend.malloc(wb.len())?;
+    let pos_buf = backend.malloc(posb.len())?;
+    let cs_buf = backend.malloc(csb.len())?;
+    let out_buf = backend.malloc(kvb.len())?;
+    let cache_buf = backend.malloc((n * 528) as usize)?;
+    let slots: Vec<i32> = (0..n).map(|i| i as i32).collect();
+    let slotb = i32_slice_to_bytes(&slots);
+    let slot_buf = backend.malloc(slotb.len())?;
+
+    backend.memcpy_h2d_sync(&kv_buf, &kvb, &stream)?;
+    backend.memcpy_h2d_sync(&w_buf, &wb, &stream)?;
+    backend.memcpy_h2d_sync(&pos_buf, &posb, &stream)?;
+    backend.memcpy_h2d_sync(&cs_buf, &csb, &stream)?;
+    backend.memcpy_h2d_sync(&slot_buf, &slotb, &stream)?;
+    backend.zero_device_buf(&out_buf, &stream)?;
+    backend.zero_device_buf(&cache_buf, &stream)?;
+
+    let tkv = HgTensor::row_major_3d(kv_buf.ptr, n, 1, d, HG_BF16);
+    let tw = HgTensor::row_major_1d(w_buf.ptr, d, HG_BF16);
+    let tpos = HgTensor::row_major_1d(pos_buf.ptr, n, HG_I32);
+    let tcs = HgTensor::row_major_2d(cs_buf.ptr, max_pos, rope_dim as i64, HG_F32);
+    let mut tout = HgTensor::row_major_3d(out_buf.ptr, n, 1, d, HG_BF16);
+    let mut tcache = HgTensor::row_major_3d(cache_buf.ptr, n, 1, 528, HG_U8);
+    let tslots = HgTensor::row_major_1d(slot_buf.ptr, n, HG_I32);
+
+    let args = HgKvNormRopeArgs {
+        kv: &tkv,
+        weight: &tw,
+        positions: &tpos,
+        cos_sin_cache: &tcs,
+        out: &mut tout,
+        kv_cache: &mut tcache,
+        slot_mapping: &tslots,
+        norm_eps: 1.0e-20,
+        rope_dim,
+        rope_offset: (d as i32) - rope_dim,
+        cast_back,
+        group_size: 32,
+        reserved: 0,
+    };
+
+    let ws_fn = backend
+        .vt()
+        .kv_norm_rope_write_workspace
+        .ok_or_else(|| anyhow::anyhow!("kv_norm_rope_write_workspace is NULL"))?;
+    let run_fn = backend
+        .vt()
+        .kv_norm_rope_write
+        .ok_or_else(|| anyhow::anyhow!("kv_norm_rope_write is NULL"))?;
+    let mut ws_bytes = 0usize;
+    backend.check(
+        unsafe { ws_fn(&args, &mut ws_bytes) },
+        "kv_norm_rope_write_workspace",
+    )?;
+    let ws = backend.malloc(ws_bytes)?;
+    backend.check(
+        unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) },
+        "kv_norm_rope_write",
+    )?;
+    stream.sync()?;
+
+    let mut out = vec![0u8; kvb.len()];
+    backend.memcpy_d2h_sync(&mut out, &out_buf, &stream)?;
+    let hash = sha256_bytes(&out);
+    Ok((out, hash))
+}
+
+pub fn run_router_gate_on_backend(
+    backend: &LoadedBackend,
+    tokens: i64,
+    num_experts: i64,
+    hidden: i64,
+    num_topk: i32,
+    seed: u64,
+) -> Result<(Vec<i32>, Vec<f32>, Vec<u16>, Vec<u16>, Vec<f32>, String)> {
+    let mut rng = Rng::new(seed);
+    let x: Vec<u16> = (0..(tokens * hidden) as usize)
+        .map(|_| rng.next_bf16(-0.5, 0.5))
+        .collect();
+    let w: Vec<u16> = (0..(num_experts * hidden) as usize)
+        .map(|_| rng.next_bf16(-0.5, 0.5))
+        .collect();
+    let bias: Vec<f32> = (0..num_experts as usize)
+        .map(|_| rng.next_f32(-0.1, 0.1))
+        .collect();
+
+    let stream = backend.stream_create()?;
+    let xb = u16_slice_to_bytes(&x);
+    let wb = u16_slice_to_bytes(&w);
+    let bb = f32_slice_to_bytes(&bias);
+
+    let x_buf = backend.malloc(xb.len())?;
+    let w_buf = backend.malloc(wb.len())?;
+    let b_buf = backend.malloc(bb.len())?;
+    let out_idx_buf = backend.malloc((tokens * (num_topk as i64) * 4) as usize)?;
+    let out_w_buf = backend.malloc((tokens * (num_topk as i64) * 4) as usize)?;
+
+    backend.memcpy_h2d_sync(&x_buf, &xb, &stream)?;
+    backend.memcpy_h2d_sync(&w_buf, &wb, &stream)?;
+    backend.memcpy_h2d_sync(&b_buf, &bb, &stream)?;
+    backend.zero_device_buf(&out_idx_buf, &stream)?;
+    backend.zero_device_buf(&out_w_buf, &stream)?;
+
+    let tx = HgTensor::row_major_2d(x_buf.ptr, tokens, hidden, HG_BF16);
+    let tw = HgTensor::row_major_2d(w_buf.ptr, num_experts, hidden, HG_BF16);
+    let tb = HgTensor::row_major_1d(b_buf.ptr, num_experts, HG_F32);
+    let mut tidx = HgTensor::row_major_2d(out_idx_buf.ptr, tokens, num_topk as i64, HG_I32);
+    let mut tout_w = HgTensor::row_major_2d(out_w_buf.ptr, tokens, num_topk as i64, HG_F32);
+
+    let args = HgMoeGateArgs {
+        x: &tx,
+        weight: &tw,
+        bias: &tb,
+        mask: ptr::null(),
+        topk_idx: &mut tidx,
+        topk_weights: &mut tout_w,
+        expert_counts: ptr::null_mut(),
+        permute_indices: ptr::null_mut(),
+        num_topk,
+        routed_scaling_factor: 1.5,
+    };
+
+    let ws_fn = backend
+        .vt()
+        .moe_router_gate_workspace
+        .ok_or_else(|| anyhow::anyhow!("moe_router_gate_workspace is NULL"))?;
+    let run_fn = backend
+        .vt()
+        .moe_router_gate
+        .ok_or_else(|| anyhow::anyhow!("moe_router_gate is NULL"))?;
+    let mut ws_bytes = 0usize;
+    backend.check(
+        unsafe { ws_fn(&args, &mut ws_bytes) },
+        "moe_router_gate_workspace",
+    )?;
+    let ws = backend.malloc(ws_bytes)?;
+    backend.check(
+        unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) },
+        "moe_router_gate",
+    )?;
+    stream.sync()?;
+
+    let mut idx_raw = vec![0u8; (tokens * (num_topk as i64) * 4) as usize];
+    let mut w_raw = vec![0u8; (tokens * (num_topk as i64) * 4) as usize];
+    backend.memcpy_d2h_sync(&mut idx_raw, &out_idx_buf, &stream)?;
+    backend.memcpy_d2h_sync(&mut w_raw, &out_w_buf, &stream)?;
+    let mut all = idx_raw.clone();
+    all.extend_from_slice(&w_raw);
+    let hash = sha256_bytes(&all);
+    Ok((
+        bytes_to_i32_vec(&idx_raw),
+        f32_bytes_to_f32(&w_raw),
+        x,
+        w,
+        bias,
+        hash,
+    ))
+}
+
+pub fn run_mhc_on_backend(
+    backend: &LoadedBackend,
+    tokens: i64,
+    hidden: i64,
+    hc_mult: i64,
+    sinkhorn_iters: i32,
+    seed: u64,
+) -> Result<(Vec<u8>, String)> {
+    let mut rng = Rng::new(seed);
+    let trunk: Vec<u16> = (0..(tokens * hc_mult * hidden) as usize)
+        .map(|_| rng.next_bf16(-1.0, 1.0))
+        .collect();
+    let mixes: Vec<f32> = (0..(tokens * 24) as usize)
+        .map(|_| rng.next_f32(-1.0, 1.0))
+        .collect();
+    let scale = [0.01f32, 0.01f32, 0.01f32];
+    let base: Vec<f32> = (0..24).map(|i| (i as f32) * 0.02 - 0.2).collect();
+    let layer_out: Vec<u16> = (0..(tokens * hidden) as usize)
+        .map(|_| rng.next_bf16(-1.0, 1.0))
+        .collect();
+
+    let stream = backend.stream_create()?;
+    let trunk_b = u16_slice_to_bytes(&trunk);
+    let mix_b = f32_slice_to_bytes(&mixes);
+    let scale_b = f32_slice_to_bytes(&scale);
+    let base_b = f32_slice_to_bytes(&base);
+    let lout_b = u16_slice_to_bytes(&layer_out);
+
+    let trunk_buf = backend.malloc(trunk_b.len())?;
+    let mix_buf = backend.malloc(mix_b.len())?;
+    let scale_buf = backend.malloc(scale_b.len())?;
+    let base_buf = backend.malloc(base_b.len())?;
+    let lout_buf = backend.malloc(lout_b.len())?;
+
+    let pre_buf = backend.malloc((tokens * 4 * 4) as usize)?;
+    let post_buf = backend.malloc((tokens * 4 * 4) as usize)?;
+    let comb_buf = backend.malloc((tokens * 16 * 4) as usize)?;
+    let mixed_buf = backend.malloc(lout_b.len())?;
+    let out_trunk_buf = backend.malloc(trunk_b.len())?;
+
+    backend.memcpy_h2d_sync(&trunk_buf, &trunk_b, &stream)?;
+    backend.memcpy_h2d_sync(&mix_buf, &mix_b, &stream)?;
+    backend.memcpy_h2d_sync(&scale_buf, &scale_b, &stream)?;
+    backend.memcpy_h2d_sync(&base_buf, &base_b, &stream)?;
+    backend.memcpy_h2d_sync(&lout_buf, &lout_b, &stream)?;
+
+    let ttrunk = HgTensor::row_major_3d(trunk_buf.ptr, tokens, hc_mult, hidden, HG_BF16);
+    let tmix = HgTensor::row_major_2d(mix_buf.ptr, tokens, 24, HG_F32);
+    let tscale = HgTensor::row_major_1d(scale_buf.ptr, 3, HG_F32);
+    let tbase = HgTensor::row_major_1d(base_buf.ptr, 24, HG_F32);
+    let tlout = HgTensor::row_major_2d(lout_buf.ptr, tokens, hidden, HG_BF16);
+
+    let mut tpre = HgTensor::row_major_2d(pre_buf.ptr, tokens, 4, HG_F32);
+    let mut tpost = HgTensor::row_major_2d(post_buf.ptr, tokens, 4, HG_F32);
+    let mut tcomb = HgTensor::row_major_3d(comb_buf.ptr, tokens, 4, 4, HG_F32);
+    let mut tmixed = HgTensor::row_major_2d(mixed_buf.ptr, tokens, hidden, HG_BF16);
+    let mut tout_trunk = HgTensor::row_major_3d(out_trunk_buf.ptr, tokens, hc_mult, hidden, HG_BF16);
+
+    let pre_args = HgMhcPreArgs {
+        x_trunk: &ttrunk,
+        input_mixes: &tmix,
+        mhc_scale: &tscale,
+        mhc_base: &tbase,
+        pre_mix: &mut tpre,
+        post_mix: &mut tpost,
+        comb_sinkhorn: &mut tcomb,
+        out_mixed: &mut tmixed,
+        sinkhorn_eps: 1.0e-6,
+        sinkhorn_iters,
+    };
+
+    let pre_ws_fn = backend
+        .vt()
+        .mhc_pre_mix_workspace
+        .ok_or_else(|| anyhow::anyhow!("mhc_pre_mix_workspace is NULL"))?;
+    let pre_fn = backend
+        .vt()
+        .mhc_pre_mix
+        .ok_or_else(|| anyhow::anyhow!("mhc_pre_mix is NULL"))?;
+    let mut ws1_bytes = 0usize;
+    backend.check(unsafe { pre_ws_fn(&pre_args, &mut ws1_bytes) }, "mhc_pre_mix_workspace")?;
+    let ws1 = backend.malloc(ws1_bytes)?;
+    backend.check(
+        unsafe { pre_fn(&pre_args, ws1.ptr, ws1.bytes, stream.ptr) },
+        "mhc_pre_mix",
+    )?;
+
+    let post_args = HgMhcPostArgs {
+        comb_sinkhorn: &tcomb,
+        residual: &ttrunk,
+        post_mix: &tpost,
+        layer_out: &tlout,
+        out_trunk: &mut tout_trunk,
+    };
+    let post_ws_fn = backend
+        .vt()
+        .mhc_post_mix_workspace
+        .ok_or_else(|| anyhow::anyhow!("mhc_post_mix_workspace is NULL"))?;
+    let post_fn = backend
+        .vt()
+        .mhc_post_mix
+        .ok_or_else(|| anyhow::anyhow!("mhc_post_mix is NULL"))?;
+    let mut ws2_bytes = 0usize;
+    backend.check(
+        unsafe { post_ws_fn(&post_args, &mut ws2_bytes) },
+        "mhc_post_mix_workspace",
+    )?;
+    let ws2 = backend.malloc(ws2_bytes)?;
+    backend.check(
+        unsafe { post_fn(&post_args, ws2.ptr, ws2.bytes, stream.ptr) },
+        "mhc_post_mix",
+    )?;
+    stream.sync()?;
+
+    let mut out = vec![0u8; trunk_b.len()];
+    backend.memcpy_d2h_sync(&mut out, &out_trunk_buf, &stream)?;
+    let hash = sha256_bytes(&out);
+    Ok((out, hash))
+}
+
+pub fn run_sampling_on_backend(
+    backend: &LoadedBackend,
+    batch: i64,
+    vocab: i64,
+    seed: u64,
+) -> Result<(Vec<i32>, Vec<i32>, Vec<f32>, Vec<f32>, Vec<i32>, Vec<i32>, Vec<u16>, String)> {
+    let mut rng = Rng::new(seed);
+    let logits: Vec<u16> = (0..(batch * vocab) as usize)
+        .map(|_| rng.next_bf16(-8.0, 8.0))
+        .collect();
+    let temps = vec![1.0f32; batch as usize];
+    let top_ks = vec![50i32; batch as usize];
+    let top_ps = vec![0.95f32; batch as usize];
+    let draws: Vec<f32> = (0..batch as usize).map(|_| rng.next_f32(0.05, 0.95)).collect();
+
+    let stream = backend.stream_create()?;
+    let lb = u16_slice_to_bytes(&logits);
+    let tb = f32_slice_to_bytes(&temps);
+    let tkb = i32_slice_to_bytes(&top_ks);
+    let tpb = f32_slice_to_bytes(&top_ps);
+    let db = f32_slice_to_bytes(&draws);
+
+    let l_buf = backend.malloc(lb.len())?;
+    let t_buf = backend.malloc(tb.len())?;
+    let tk_buf = backend.malloc(tkb.len())?;
+    let tp_buf = backend.malloc(tpb.len())?;
+    let d_buf = backend.malloc(db.len())?;
+
+    let b4 = (batch * 4) as usize;
+    let t1i_buf = backend.malloc(b4)?;
+    let t2i_buf = backend.malloc(b4)?;
+    let t1v_buf = backend.malloc(b4)?;
+    let t2v_buf = backend.malloc(b4)?;
+    let nf_buf = backend.malloc(b4)?;
+    let tok_buf = backend.malloc(b4)?;
+
+    backend.memcpy_h2d_sync(&l_buf, &lb, &stream)?;
+    backend.memcpy_h2d_sync(&t_buf, &tb, &stream)?;
+    backend.memcpy_h2d_sync(&tk_buf, &tkb, &stream)?;
+    backend.memcpy_h2d_sync(&tp_buf, &tpb, &stream)?;
+    backend.memcpy_h2d_sync(&d_buf, &db, &stream)?;
+
+    let tl = HgTensor::row_major_2d(l_buf.ptr, batch, vocab, HG_BF16);
+    let mut tt1i = HgTensor::row_major_1d(t1i_buf.ptr, batch, HG_I32);
+    let mut tt2i = HgTensor::row_major_1d(t2i_buf.ptr, batch, HG_I32);
+    let mut tt1v = HgTensor::row_major_1d(t1v_buf.ptr, batch, HG_F32);
+    let mut tt2v = HgTensor::row_major_1d(t2v_buf.ptr, batch, HG_F32);
+    let mut tnf = HgTensor::row_major_1d(nf_buf.ptr, batch, HG_I32);
+
+    let top2_args = HgSamplingTop2Args {
+        logits: &tl,
+        top1_index: &mut tt1i,
+        top2_index: &mut tt2i,
+        top1_value: &mut tt1v,
+        top2_value: &mut tt2v,
+        nonfinite: &mut tnf,
+    };
+
+    let ws_top2 = backend
+        .vt()
+        .sampling_top2_workspace
+        .ok_or_else(|| anyhow::anyhow!("sampling_top2_workspace is NULL"))?;
+    let run_top2 = backend
+        .vt()
+        .sampling_top2
+        .ok_or_else(|| anyhow::anyhow!("sampling_top2 is NULL"))?;
+    let mut ws1 = 0usize;
+    backend.check(unsafe { ws_top2(&top2_args, &mut ws1) }, "sampling_top2_workspace")?;
+    let ws1_buf = backend.malloc(ws1)?;
+    backend.check(
+        unsafe { run_top2(&top2_args, ws1_buf.ptr, ws1_buf.bytes, stream.ptr) },
+        "sampling_top2",
+    )?;
+
+    let tt = HgTensor::row_major_1d(t_buf.ptr, batch, HG_F32);
+    let ttk = HgTensor::row_major_1d(tk_buf.ptr, batch, HG_I32);
+    let ttp = HgTensor::row_major_1d(tp_buf.ptr, batch, HG_F32);
+    let td = HgTensor::row_major_1d(d_buf.ptr, batch, HG_F32);
+    let mut ttok = HgTensor::row_major_1d(tok_buf.ptr, batch, HG_I32);
+    let samp_args = HgSamplingSampleArgs {
+        logits: &tl,
+        temperatures: &tt,
+        top_k: &ttk,
+        top_p: &ttp,
+        min_p: ptr::null(),
+        bitmask: ptr::null(),
+        rng_seeds: ptr::null(),
+        uniform_draws: &td,
+        out_token_ids: &mut ttok,
+    };
+    let ws_s = backend
+        .vt()
+        .sampling_sample_workspace
+        .ok_or_else(|| anyhow::anyhow!("sampling_sample_workspace is NULL"))?;
+    let run_s = backend
+        .vt()
+        .sampling_sample
+        .ok_or_else(|| anyhow::anyhow!("sampling_sample is NULL"))?;
+    let mut ws2 = 0usize;
+    backend.check(unsafe { ws_s(&samp_args, &mut ws2) }, "sampling_sample_workspace")?;
+    let ws2_buf = backend.malloc(ws2)?;
+    backend.check(
+        unsafe { run_s(&samp_args, ws2_buf.ptr, ws2_buf.bytes, stream.ptr) },
+        "sampling_sample",
+    )?;
+    stream.sync()?;
+
+    let mut r1i = vec![0u8; b4];
+    let mut r2i = vec![0u8; b4];
+    let mut r1v = vec![0u8; b4];
+    let mut r2v = vec![0u8; b4];
+    let mut rnf = vec![0u8; b4];
+    let mut rtok = vec![0u8; b4];
+    backend.memcpy_d2h_sync(&mut r1i, &t1i_buf, &stream)?;
+    backend.memcpy_d2h_sync(&mut r2i, &t2i_buf, &stream)?;
+    backend.memcpy_d2h_sync(&mut r1v, &t1v_buf, &stream)?;
+    backend.memcpy_d2h_sync(&mut r2v, &t2v_buf, &stream)?;
+    backend.memcpy_d2h_sync(&mut rnf, &nf_buf, &stream)?;
+    backend.memcpy_d2h_sync(&mut rtok, &tok_buf, &stream)?;
+
+    let mut all = Vec::new();
+    all.extend_from_slice(&r1i);
+    all.extend_from_slice(&r2i);
+    all.extend_from_slice(&rtok);
+    let hash = sha256_bytes(&all);
+
+    Ok((
+        bytes_to_i32_vec(&r1i),
+        bytes_to_i32_vec(&r2i),
+        f32_bytes_to_f32(&r1v),
+        f32_bytes_to_f32(&r2v),
+        bytes_to_i32_vec(&rnf),
+        bytes_to_i32_vec(&rtok),
+        logits,
+        hash,
+    ))
+}
+
+pub fn decode_a1_f32(is_fp8: bool, out_bytes: &[u8]) -> Vec<f32> {
+    let _ = is_fp8;
+    bf16_bytes_to_f32(out_bytes)
+}
+
+pub fn fp8_dequant_matrix(data: &[u8], sf: &[u8], rows: usize, cols: usize, gran_mn: usize) -> Vec<f32> {
+    let kb = cols / 32;
+    let mut out = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        for c in 0..cols {
+            let s = ue8m0_to_f32(sf[(r / gran_mn) * kb + (c / 32)]);
+            out[r * cols + c] = e4m3_to_f32(data[r * cols + c]) * s;
+        }
+    }
+    out
+}
+
+pub fn max_bf16_diff(a: &[u16], b: &[u16]) -> f32 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| (bf16_to_f32(x) - bf16_to_f32(y)).abs())
+        .fold(0.0f32, f32::max)
+}
+
+pub fn bf16_from_le_bytes(bytes: &[u8]) -> Vec<u16> {
+    bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect()
+}
+
+pub fn vec_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
+    let u: Vec<u16> = vals.iter().map(|&v| f32_to_bf16(v)).collect();
+    u16_slice_to_bytes(&u)
+}

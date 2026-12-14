@@ -1,0 +1,507 @@
+# HardwareGround dsv41f/v1 Verification Shape Matrix
+# Derived from DeepSeek-V4.1-Flash (DP8 + EP8, 40 layers, hidden=5120, vocab=129280)
+
+[meta]
+spec = "dsv41f/v1"
+model = "DeepSeek-V4.1-Flash"
+hidden_size = 5120
+vocab_size = 129280
+num_layers = 40
+num_routed_experts = 384
+num_experts_per_rank = 48
+num_topk = 6
+moe_intermediate = 2304
+head_dim = 512
+rope_dim = 64
+n_heads = 64
+n_kv_heads = 1
+sliding_window = 128
+index_n_heads = 32
+index_head_dim = 128
+index_topk = 512
+hc_mult = 4
+sinkhorn_iters = 20
+rms_norm_eps = 1.0e-20
+hc_eps = 1.0e-6
+
+[gates.accuracy]
+bf16_min_cos = 0.9999
+bf16_max_rel_l2 = 1.0e-2
+fp8_min_cos = 0.999
+fp8_max_rel_l2 = 3.0e-2
+fp4_min_cos = 0.995
+fp4_max_rel_l2 = 8.0e-2
+
+[gates.system]
+max_host_launch_us = 20.0
+warmups = 20
+measure_iters = 100
+graph_replays = 100
+
+[gates.roofline]
+phase1_min_mbu = 0.35
+phase1_min_mfu = 0.50
+phase2_target_mbu = 0.65
+phase2_target_mfu = 0.75
+max_host_gap_ratio = 0.05
+hbm_probe_bytes = 536870912
+
+# ============================================================================
+# OP-A1: Dense Quantized GEMM (NT layout: D[M,N] = A[M,K] * B[N,K]^T)
+# ============================================================================
+[[op_a1]]
+name = "decode_m1_qkv"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+m = 1
+n = 1280
+k = 5120
+dtypes = ["bf16", "fp8"]
+
+[[op_a1]]
+name = "decode_m1_kv"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+m = 1
+n = 576
+k = 5120
+dtypes = ["bf16", "fp8"]
+
+[[op_a1]]
+name = "decode_m32_oproj"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+m = 32
+n = 5120
+k = 1024
+dtypes = ["bf16", "fp8"]
+
+[[op_a1]]
+name = "decode_m128_qkv"
+phase = "decode"
+regime = "memory"
+profile = "roofline"
+m = 128
+n = 1280
+k = 5120
+dtypes = ["bf16", "fp8"]
+
+[[op_a1]]
+name = "decode_m192_lmhead"
+phase = "decode"
+regime = "memory"
+profile = "roofline"
+m = 192
+n = 129280
+k = 5120
+dtypes = ["bf16", "fp8"]
+
+[[op_a1]]
+name = "decode_m8_lmhead_parity"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+m = 8
+n = 1280
+k = 5120
+dtypes = ["bf16", "fp8"]
+
+[[op_a1]]
+name = "prefill_m2048_shared_up"
+phase = "prefill"
+regime = "compute"
+profile = "roofline"
+m = 2048
+n = 4608
+k = 5120
+dtypes = ["bf16", "fp8"]
+
+[[op_a1]]
+name = "prefill_m8192_shared_down"
+phase = "prefill"
+regime = "compute"
+profile = "roofline"
+m = 8192
+n = 5120
+k = 2304
+dtypes = ["bf16", "fp8"]
+
+[[op_a1]]
+name = "prefill_m8192_qkv_fpeak"
+phase = "prefill"
+regime = "compute"
+profile = "roofline"
+m = 8192
+n = 5120
+k = 5120
+dtypes = ["bf16", "fp8"]
+is_fpeak_probe = true
+
+# ============================================================================
+# OP-A2: MoE Grouped GEMM (EP8 -> 48 local experts)
+# ============================================================================
+[[op_a2]]
+name = "moe_decode_t6_parity"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+num_experts = 48
+total_tokens = 6
+hidden = 5120
+intermediate = 2304
+skew = "uniform"
+
+[[op_a2]]
+name = "moe_decode_t48"
+phase = "decode"
+regime = "memory"
+profile = "roofline"
+num_experts = 48
+total_tokens = 48
+hidden = 5120
+intermediate = 2304
+skew = "uniform"
+
+[[op_a2]]
+name = "moe_decode_t192_skew2x"
+phase = "decode"
+regime = "memory"
+profile = "roofline"
+num_experts = 48
+total_tokens = 192
+hidden = 5120
+intermediate = 2304
+skew = "2x"
+
+[[op_a2]]
+name = "moe_prefill_t12288"
+phase = "prefill"
+regime = "compute"
+profile = "roofline"
+num_experts = 48
+total_tokens = 12288
+hidden = 5120
+intermediate = 2304
+skew = "uniform"
+
+# ============================================================================
+# OP-A3: Sparse MLA Prefill & Decode
+# ============================================================================
+[[op_a3]]
+name = "mla_decode_b1_sq1_kv512_parity"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+is_decode = true
+batch = 1
+seq_q = 1
+seq_kv = 512
+n_heads = 64
+head_dim = 512
+rope_dim = 64
+topk = 128
+sliding_window = 128
+
+[[op_a3]]
+name = "mla_decode_b16_sq1_kv8192"
+phase = "decode"
+regime = "memory"
+profile = "roofline"
+is_decode = true
+batch = 16
+seq_q = 1
+seq_kv = 8192
+n_heads = 64
+head_dim = 512
+rope_dim = 64
+topk = 512
+sliding_window = 128
+
+[[op_a3]]
+name = "mla_decode_b32_sq6_kv32768"
+phase = "decode"
+regime = "memory"
+profile = "roofline"
+is_decode = true
+batch = 32
+seq_q = 6
+seq_kv = 32768
+n_heads = 64
+head_dim = 512
+rope_dim = 64
+topk = 512
+sliding_window = 128
+
+[[op_a3]]
+name = "mla_prefill_sq64_kv256_parity"
+phase = "prefill"
+regime = "compute"
+profile = "parity"
+is_decode = false
+batch = 2
+seq_q = 32
+seq_kv = 256
+n_heads = 64
+head_dim = 512
+rope_dim = 64
+topk = 128
+sliding_window = 128
+
+[[op_a3]]
+name = "mla_prefill_packed2048"
+phase = "prefill"
+regime = "compute"
+profile = "roofline"
+is_decode = false
+batch = 4
+seq_q = 512
+seq_kv = 2048
+n_heads = 64
+head_dim = 512
+rope_dim = 64
+topk = 512
+sliding_window = 128
+
+# ============================================================================
+# OP-A4: Sparse Indexer & Candidate Chain
+# ============================================================================
+[[op_a4]]
+name = "indexer_sq8_kv1024_parity"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+seq_q = 8
+seq_kv = 1024
+n_heads = 32
+head_dim = 128
+topk = 512
+block_size = 8
+topk_blocks = 128
+
+[[op_a4]]
+name = "indexer_sq32_kv16384"
+phase = "decode"
+regime = "memory"
+profile = "roofline"
+seq_q = 32
+seq_kv = 16384
+n_heads = 32
+head_dim = 128
+topk = 512
+block_size = 8
+topk_blocks = 2048
+
+# ============================================================================
+# OP-A5: EP Dispatch & Combine
+# ============================================================================
+[[op_a5]]
+name = "ep_decode_m8_parity"
+phase = "decode"
+regime = "comm"
+profile = "parity"
+ranks = 8
+tokens_per_rank = 8
+hidden = 5120
+num_experts = 384
+topk = 6
+
+[[op_a5]]
+name = "ep_decode_m32"
+phase = "decode"
+regime = "comm"
+profile = "roofline"
+ranks = 8
+tokens_per_rank = 32
+hidden = 5120
+num_experts = 384
+topk = 6
+
+[[op_a5]]
+name = "ep_prefill_m8192"
+phase = "prefill"
+regime = "comm"
+profile = "roofline"
+ranks = 8
+tokens_per_rank = 8192
+hidden = 5120
+num_experts = 384
+topk = 6
+
+# ============================================================================
+# OP-B1: RMSNorm + Dynamic Block Quantization
+# ============================================================================
+[[op_b1]]
+name = "rmsnorm_m1_d5120_bf16"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+m = 1
+d = 5120
+group_size = 32
+do_quant = false
+has_residual = false
+
+[[op_b1]]
+name = "rmsnorm_m32_d5120_fp8_resid"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+m = 32
+d = 5120
+group_size = 32
+do_quant = true
+has_residual = true
+
+[[op_b1]]
+name = "rmsnorm_m32_d1280_fp8"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+m = 32
+d = 1280
+group_size = 32
+do_quant = true
+has_residual = false
+
+[[op_b1]]
+name = "rmsnorm_m192_d512_bf16"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+m = 192
+d = 512
+group_size = 32
+do_quant = false
+has_residual = false
+
+[[op_b1]]
+name = "rmsnorm_m8192_d5120_fp8"
+phase = "prefill"
+regime = "memory"
+profile = "roofline"
+m = 8192
+d = 5120
+group_size = 32
+do_quant = true
+has_residual = true
+
+# ============================================================================
+# OP-B2: KV Norm + YaRN RoPE + Paged KV Write
+# ============================================================================
+[[op_b2]]
+name = "kvnorm_m1_d512_decode"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+n = 1
+d = 512
+rope_dim = 64
+cast_back = 1
+
+[[op_b2]]
+name = "kvnorm_m32_d512_decode"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+n = 32
+d = 512
+rope_dim = 64
+cast_back = 1
+
+[[op_b2]]
+name = "kvnorm_m8192_d512_prefill"
+phase = "prefill"
+regime = "memory"
+profile = "roofline"
+n = 8192
+d = 512
+rope_dim = 64
+cast_back = 1
+
+# ============================================================================
+# OP-B3: MoE Router Gate
+# ============================================================================
+[[op_b3]]
+name = "router_m1_e384"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+tokens = 1
+num_experts = 384
+hidden = 5120
+num_topk = 6
+
+[[op_b3]]
+name = "router_m32_e384"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+tokens = 32
+num_experts = 384
+hidden = 5120
+num_topk = 6
+
+[[op_b3]]
+name = "router_m8192_e384"
+phase = "prefill"
+regime = "memory"
+profile = "roofline"
+tokens = 8192
+num_experts = 384
+hidden = 5120
+num_topk = 6
+
+# ============================================================================
+# OP-B4: mHC Mixing & Sinkhorn-20
+# ============================================================================
+[[op_b4]]
+name = "mhc_m1_d5120"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+tokens = 1
+hidden = 5120
+hc_mult = 4
+sinkhorn_iters = 20
+
+[[op_b4]]
+name = "mhc_m32_d5120"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+tokens = 32
+hidden = 5120
+hc_mult = 4
+sinkhorn_iters = 20
+
+[[op_b4]]
+name = "mhc_m8192_d5120"
+phase = "prefill"
+regime = "memory"
+profile = "roofline"
+tokens = 8192
+hidden = 5120
+hc_mult = 4
+sinkhorn_iters = 20
+
+# ============================================================================
+# OP-B5: Device Sampling & Greedy Top-2
+# ============================================================================
+[[op_b5]]
+name = "sampling_b1_v129280"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+batch = 1
+vocab = 129280
+
+[[op_b5]]
+name = "sampling_b32_v129280"
+phase = "decode"
+regime = "memory"
+profile = "roofline"
+batch = 32
+vocab = 129280

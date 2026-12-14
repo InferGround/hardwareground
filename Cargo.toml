@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "harness/hg-abi-sys",
+    "harness/hg-gates",
+    "harness/hg-verify",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"

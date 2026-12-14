@@ -1,0 +1,15 @@
+# Build artifacts and caches
+/target/
+**/target/
+/build/
+**/build/
+*.o
+*.a
+*.so
+*.cubin
+*.fatbin
+*.ptx
+.jit-cache/
+.ds41f-jit-cache/
+reports/*.tmp
+reports/*.raw.log

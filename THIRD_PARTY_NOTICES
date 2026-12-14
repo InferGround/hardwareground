@@ -1,0 +1,54 @@
+HardwareGround Third-Party Notices
+==================================
+
+HardwareGround itself is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+During local development (via HG_INFERGROUND_ROOT) and in the NVIDIA B200 SM100
+reference backend (`backends/b200`), HardwareGround reuses or adapts components from
+the following open-source upstream projects. All upstream components have been
+audited to be Python-free and free of PyTorch / cuBLASLt runtime dependencies
+under the HardwareGround pure-source policy:
+
+1. DeepGEMM (https://github.com/deepseek-ai/DeepGEMM)
+   - Pinned Commit: 1fc9c66975ee322d628b3288534ca0e9ce12a64d
+   - License: MIT License, Copyright (c) 2025 DeepSeek
+   - Usage: SM100 FP8/BF16/FP4 GEMM, Mega-MoE, Mega-Gate, and MQA logit kernels
+     built with a minimal header-only C++20 metadata shim (`aten_shim/`), with
+     cuBLASLt disabled at compile time and runtime.
+
+2. DeepJIT (https://github.com/deepseek-ai/DeepJIT)
+   - Pinned Commits: 2efdab421e1cfb17fe8bc20e11ca72aa6d0e6c43 (DeepGEMM pin),
+     cba802df081985141eeee36803685775c183a047 (DeepEP pin)
+   - License: MIT License, Copyright (c) 2026 DeepSeek
+   - Usage: Runtime NVCC compilation & CUBIN loading via libcuda.so.1 (`D41F_NO_PYBIND`
+     mode, Python GIL release disabled).
+
+3. FlashMLA (https://github.com/deepseek-ai/FlashMLA)
+   - Pinned Commit: 2e5429fc5653bab6e081f09477126f731882a6a9
+   - License: MIT License, Copyright (c) 2025 DeepSeek
+   - Usage: SM100 Sparse MLA prefill/decode CUDA kernels invoked directly via POD
+     parameter structs, bypassing ATen API wrappers.
+
+4. DeepEP (https://github.com/deepseek-ai/DeepEP)
+   - Pinned Commit: 93eb6eb238127e96c6d7a4a625a6dad158348509
+   - License: MIT License, Copyright (c) 2025 DeepSeek
+   - Usage: Expert-parallel expanded layout semantics and symmetric P2P design.
+
+5. DeepSelect (https://github.com/deepseek-ai/DeepSelect)
+   - Pinned Commit: bfa4507d935f17ebfc3d0f00ff7d3c9a4d0e5c18
+   - License: MIT License, Copyright (c) 2025 DeepSeek
+   - Usage: SM100 Top-K selection kernels invoked directly via POD parameters.
+
+6. TileLang Templates & Exported Kernels (https://github.com/tile-ai/tilelang)
+   - Version: 0.1.15 (PyPI sha256 ca021a3450ad84b8fe7deb1b659c8d3d2e4b0855fdb59e2992a5349acf019881)
+   - License: MIT License, Copyright (c) Tile-AI
+   - Usage: Header-only C++/CUDA templates (`tl_templates/cuda/`) and exported CUDA
+     kernel sources.
+
+7. NVIDIA CUTLASS / CuTe (https://github.com/NVIDIA/cutlass)
+   - License: BSD-3-Clause License, Copyright (c) NVIDIA Corporation
+   - Usage: Header-only CuTe/CUTLASS templates for SM100 MMA/TMA instructions.
+
+8. FlashInfer / SGLang Sampling Kernels (reference design)
+   - License: Apache License 2.0
+   - Usage: Reference design for device-side sampling and Top-K/Top-P primitives.
