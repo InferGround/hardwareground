@@ -128,6 +128,111 @@ __device__ __forceinline__ float warp_reduce_max(float val) {
     return val;
 }
 
+__global__ void rmsnorm_bf16_fp8_g32_fast_kernel(
+    const uint16_t* __restrict__ x_ptr,
+    const uint16_t* __restrict__ w_ptr,
+    const uint16_t* __restrict__ res_ptr,
+    uint8_t* __restrict__ y_fp8_ptr,
+    uint8_t* __restrict__ sf_u8_ptr,
+    uint16_t* __restrict__ res_out_ptr,
+    uint16_t* __restrict__ y_origin_ptr,
+    int64_t m,
+    int64_t d,
+    int64_t x_s0,
+    int64_t r_s0,
+    int64_t y_s0,
+    int64_t sf_s0,
+    int64_t ro_s0,
+    int64_t yo_s0,
+    float eps,
+    float out_scale) {
+    const int64_t row = blockIdx.x;
+    if (row >= m) return;
+
+    extern __shared__ float smem[];
+    float* s_warp = smem;                                       /* [16] */
+    uint16_t* s_row = reinterpret_cast<uint16_t*>(smem + 16);   /* [d] BF16 */
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp_id = tid >> 5;
+    const int num_warps = blockDim.x >> 5;
+
+    float sq_local = 0.0f;
+    const int64_t d_vec8 = d >> 3;
+    const uint4* xv = reinterpret_cast<const uint4*>(x_ptr + row * x_s0);
+    const uint4* rv = res_ptr ? reinterpret_cast<const uint4*>(res_ptr + row * r_s0) : nullptr;
+    uint4* rov = res_out_ptr ? reinterpret_cast<uint4*>(res_out_ptr + row * ro_s0) : nullptr;
+    uint4* srow_v = reinterpret_cast<uint4*>(s_row);
+
+    for (int64_t iv = tid; iv < d_vec8; iv += blockDim.x) {
+        const uint4 xw = xv[iv];
+        const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(&xw);
+        uint4 out_w = xw;
+        if (rv) {
+            const uint4 rw = rv[iv];
+            const __nv_bfloat16* rb = reinterpret_cast<const __nv_bfloat16*>(&rw);
+            __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(&out_w);
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const __nv_bfloat16 sb = __float2bfloat16_rn(__bfloat162float(xb[u]) + __bfloat162float(rb[u]));
+                const float fv = __bfloat162float(sb);
+                ob[u] = sb;
+                sq_local += fv * fv;
+            }
+            if (rov) rov[iv] = out_w;
+        } else {
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const float fv = __bfloat162float(xb[u]);
+                sq_local += fv * fv;
+            }
+        }
+        srow_v[iv] = out_w;
+    }
+
+    sq_local = warp_reduce_sum(sq_local);
+    if (lane == 0) s_warp[warp_id] = sq_local;
+    __syncthreads();
+
+    if (warp_id == 0) {
+        float val = (lane < num_warps) ? s_warp[lane] : 0.0f;
+        val = warp_reduce_sum(val);
+        if (lane == 0) {
+            s_warp[0] = rsqrtf(val / static_cast<float>(d) + eps);
+        }
+    }
+    __syncthreads();
+
+    const float rstd = s_warp[0];
+    const int64_t groups = d >> 5;
+    uint8_t* y_row = y_fp8_ptr + row * y_s0;
+    uint8_t* sf_row = sf_u8_ptr + row * sf_s0;
+    uint16_t* yo_row = y_origin_ptr ? (y_origin_ptr + row * yo_s0) : nullptr;
+
+    for (int64_t g = warp_id; g < groups; g += num_warps) {
+        const int64_t c = (g << 5) + lane;
+        const float xv_f = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(s_row + c));
+        const float wv_f = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(w_ptr + c));
+        const __nv_bfloat16 y_bf16 = __float2bfloat16_rn(xv_f * rstd * (wv_f * out_scale));
+        const float yr = __bfloat162float(y_bf16);
+        if (yo_row) {
+            yo_row[c] = *reinterpret_cast<const uint16_t*>(&y_bf16);
+        }
+        float amax = warp_reduce_max(fabsf(yr));
+        amax = fmaxf(amax, 1e-4f);
+        const float raw_scale = amax / 448.0f;
+        const uint32_t bits = __float_as_uint(raw_scale);
+        const int32_t e = static_cast<int32_t>(((bits - 1u) >> 23) + 1u) - 127;
+        const float qscale = __uint_as_float(static_cast<uint32_t>(127 - e) << 23);
+        if (lane == 0) {
+            sf_row[g] = static_cast<uint8_t>(e + 127);
+        }
+        const __nv_fp8_storage_t q = __nv_cvt_float_to_fp8(yr * qscale, __NV_SATFINITE, __NV_E4M3);
+        y_row[c] = static_cast<uint8_t>(q);
+    }
+}
+
 __global__ void rmsnorm_quant_kernel(
     const void* __restrict__ x_ptr,
     const void* __restrict__ w_ptr,
@@ -237,32 +342,17 @@ __global__ void rmsnorm_quant_kernel(
 
     const float rstd = s_warp[0];
 
-    /* Compute normed y_norm into s_row, write y_origin and non-quantized y. */
-    for (int64_t c = tid; c < d; c += blockDim.x) {
-        const float wv = read_elem_f32(w_ptr, c * w_s0, w_is_bf16);
-        const float yn = s_row[c] * rstd * (wv * out_scale);
-        const float yr = round_to_x_dtype(yn, x_is_bf16);
-        s_row[c] = yr;
-        if (y_origin_ptr != nullptr) {
-            write_elem_from_f32(y_origin_ptr, row * yo_s0 + c * yo_s1, yr, yo_is_bf16);
-        }
-        if (!y_is_fp8) {
-            write_elem_from_f32(y_ptr, row * y_s0 + c * y_s1, yr, y_is_bf16);
-        }
-    }
-
-    if (!y_is_fp8) {
-        return;
-    }
-    __syncthreads();
-
-    const int64_t groups = d / group_size;
-    auto* y_fp8 = reinterpret_cast<uint8_t*>(y_ptr);
-
-    if (group_size == 32) {
+    /* Fast single-pass fused norm + group-32 FP8 quantization without second smem round-trip. */
+    if (y_is_fp8 && group_size == 32) {
+        const int64_t groups = d >> 5;
+        auto* y_fp8 = reinterpret_cast<uint8_t*>(y_ptr);
         for (int64_t g = warp_id; g < groups; g += num_warps) {
-            const int64_t c = g * 32 + lane;
-            const float yr = s_row[c];
+            const int64_t c = (g << 5) + lane;
+            const float wv = read_elem_f32(w_ptr, c * w_s0, w_is_bf16);
+            const float yr = round_to_x_dtype(s_row[c] * rstd * (wv * out_scale), x_is_bf16);
+            if (y_origin_ptr != nullptr) {
+                write_elem_from_f32(y_origin_ptr, row * yo_s0 + c * yo_s1, yr, yo_is_bf16);
+            }
             float amax = warp_reduce_max(fabsf(yr));
             amax = fmaxf(amax, 1e-4f);
             const float raw_scale = amax / 448.0f;
@@ -288,43 +378,97 @@ __global__ void rmsnorm_quant_kernel(
             const __nv_fp8_storage_t q = __nv_cvt_float_to_fp8(yr * qscale, __NV_SATFINITE, __NV_E4M3);
             y_fp8[row * y_s0 + c * y_s1] = static_cast<uint8_t>(q);
         }
-    } else {
-        /* group_size == 128: blockDim.x == 128 processes 1 full group per iteration cleanly. */
-        for (int64_t g = 0; g < groups; ++g) {
-            const int64_t c = g * 128 + tid;
+        return;
+    }
+
+    /* Non-quantized vectorized BF16 fast path. */
+    if (!y_is_fp8 && x_is_bf16 && w_is_bf16 && y_is_bf16 && y_s1 == 1 && (y_s0 & 7) == 0 &&
+        w_s0 == 1 && ((d & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(w_ptr) & 15) == 0) &&
+        ((reinterpret_cast<uintptr_t>(y_ptr) & 15) == 0) &&
+        (!y_origin_ptr || (yo_is_bf16 && yo_s1 == 1 && (yo_s0 & 7) == 0 &&
+                           ((reinterpret_cast<uintptr_t>(y_origin_ptr) & 15) == 0)))) {
+        const int64_t d_vec8 = d >> 3;
+        const uint4* wv_ptr = reinterpret_cast<const uint4*>(w_ptr);
+        uint4* yv_ptr = reinterpret_cast<uint4*>(reinterpret_cast<uint16_t*>(y_ptr) + row * y_s0);
+        uint4* yov_ptr = y_origin_ptr ? reinterpret_cast<uint4*>(
+            reinterpret_cast<uint16_t*>(y_origin_ptr) + row * yo_s0) : nullptr;
+        for (int64_t iv = tid; iv < d_vec8; iv += blockDim.x) {
+            const uint4 ww = wv_ptr[iv];
+            const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(&ww);
+            uint4 yw{};
+            __nv_bfloat16* yb = reinterpret_cast<__nv_bfloat16*>(&yw);
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const float yn = s_row[(iv << 3) + u] * rstd * (__bfloat162float(wb[u]) * out_scale);
+                yb[u] = __float2bfloat16_rn(yn);
+            }
+            yv_ptr[iv] = yw;
+            if (yov_ptr) yov_ptr[iv] = yw;
+        }
+        return;
+    }
+
+    /* General fallback (F32 or group_size == 128). */
+    for (int64_t c = tid; c < d; c += blockDim.x) {
+        const float wv = read_elem_f32(w_ptr, c * w_s0, w_is_bf16);
+        const float yn = s_row[c] * rstd * (wv * out_scale);
+        const float yr = round_to_x_dtype(yn, x_is_bf16);
+        s_row[c] = yr;
+        if (y_origin_ptr != nullptr) {
+            write_elem_from_f32(y_origin_ptr, row * yo_s0 + c * yo_s1, yr, yo_is_bf16);
+        }
+        if (!y_is_fp8) {
+            write_elem_from_f32(y_ptr, row * y_s0 + c * y_s1, yr, y_is_bf16);
+        }
+    }
+
+    if (!y_is_fp8) {
+        return;
+    }
+    __syncthreads();
+
+    const int64_t groups = d / group_size;
+    auto* y_fp8 = reinterpret_cast<uint8_t*>(y_ptr);
+    /* group_size == 128: blockDim.x == 128 processes 1 full group per iteration cleanly. */
+    for (int64_t g = 0; g < groups; ++g) {
+        const int64_t c = g * 128 + tid;
+        if (c < d) {
             const float yr = s_row[c];
             float wmax = warp_reduce_max(fabsf(yr));
             if (lane == 0) s_warp[warp_id] = wmax;
-            __syncthreads();
-            if (warp_id == 0) {
-                float bm = (lane < num_warps) ? s_warp[lane] : 0.0f;
-                bm = warp_reduce_max(bm);
-                if (lane == 0) s_warp[0] = fmaxf(bm, 1e-4f);
-            }
-            __syncthreads();
-            const float raw_scale = s_warp[0] / 448.0f;
-            float qscale = 1.0f / raw_scale;
-            float store_f32 = raw_scale;
-            uint8_t store_u8 = 127u;
-            if (round_sf_ue8m0 != 0 || sf_is_ue8m0) {
-                const uint32_t bits = __float_as_uint(raw_scale);
-                const int32_t e = static_cast<int32_t>(((bits - 1u) >> 23) + 1u) - 127;
-                qscale = __uint_as_float(static_cast<uint32_t>(127 - e) << 23);
-                store_u8 = static_cast<uint8_t>(e + 127);
-                store_f32 = __uint_as_float(static_cast<uint32_t>(store_u8) << 23);
-            }
-            if (tid == 0) {
-                const int64_t sf_off = row * sf_s0 + g * sf_s1;
-                if (sf_is_ue8m0) {
-                    reinterpret_cast<uint8_t*>(sf_ptr)[sf_off] = store_u8;
-                } else {
-                    reinterpret_cast<float*>(sf_ptr)[sf_off] = store_f32;
-                }
-            }
-            const __nv_fp8_storage_t q = __nv_cvt_float_to_fp8(yr * qscale, __NV_SATFINITE, __NV_E4M3);
-            y_fp8[row * y_s0 + c * y_s1] = static_cast<uint8_t>(q);
-            __syncthreads();
         }
+        __syncthreads();
+        if (warp_id == 0) {
+            float bm = (lane < num_warps) ? s_warp[lane] : 0.0f;
+            bm = warp_reduce_max(bm);
+            if (lane == 0) s_warp[0] = fmaxf(bm, 1e-4f);
+        }
+        __syncthreads();
+        const float raw_scale = s_warp[0] / 448.0f;
+        float qscale = 1.0f / raw_scale;
+        float store_f32 = raw_scale;
+        uint8_t store_u8 = 127u;
+        if (round_sf_ue8m0 != 0 || sf_is_ue8m0) {
+            const uint32_t bits = __float_as_uint(raw_scale);
+            const int32_t e = static_cast<int32_t>(((bits - 1u) >> 23) + 1u) - 127;
+            qscale = __uint_as_float(static_cast<uint32_t>(127 - e) << 23);
+            store_u8 = static_cast<uint8_t>(e + 127);
+            store_f32 = __uint_as_float(static_cast<uint32_t>(store_u8) << 23);
+        }
+        if (tid == 0) {
+            const int64_t sf_off = row * sf_s0 + g * sf_s1;
+            if (sf_is_ue8m0) {
+                reinterpret_cast<uint8_t*>(sf_ptr)[sf_off] = store_u8;
+            } else {
+                reinterpret_cast<float*>(sf_ptr)[sf_off] = store_f32;
+            }
+        }
+        if (c < d) {
+            const __nv_fp8_storage_t q = __nv_cvt_float_to_fp8(s_row[c] * qscale, __NV_SATFINITE, __NV_E4M3);
+            y_fp8[row * y_s0 + c * y_s1] = static_cast<uint8_t>(q);
+        }
+        __syncthreads();
     }
 }
 
@@ -409,7 +553,8 @@ int32_t launch_rmsnorm_quant_cuda(const hg_rmsnorm_quant_args_t* args, void* str
     const int64_t m = args->x->shape[0];
     const int64_t d = args->x->shape[1];
     const size_t smem_bytes = static_cast<size_t>(8 + d) * sizeof(float);
-    const int threads = 128;
+    const bool is_g128 = (args->y->dtype == HG_FP8_E4M3 && args->group_size == 128);
+    const int threads = is_g128 ? 128 : 256;
     const dim3 grid(static_cast<unsigned>(m));
 
     if (smem_bytes > 48 * 1024) {
@@ -431,6 +576,36 @@ int32_t launch_rmsnorm_quant_cuda(const hg_rmsnorm_quant_args_t* args, void* str
     void* sf_ptr = y_fp8 ? args->y->scale_data : nullptr;
     const int64_t sf_s0 = y_fp8 ? args->y->scale_stride[0] : 0;
     const int64_t sf_s1 = y_fp8 ? args->y->scale_stride[1] : 0;
+
+    const bool fast_bf16_fp8 =
+        y_fp8 && (args->group_size == 32) && ((d & 31) == 0) &&
+        (args->x->dtype == HG_BF16) && (args->w->dtype == HG_BF16) &&
+        (args->y->scale_dtype == HG_UE8M0) &&
+        (args->x->stride[1] == 1) && ((args->x->stride[0] & 7) == 0) &&
+        (args->w->stride[0] == 1) && (args->y->stride[1] == 1) && (sf_s1 == 1) &&
+        ((reinterpret_cast<uintptr_t>(args->x->data) & 15) == 0) &&
+        (!res_ptr || (r_s1 == 1 && (r_s0 & 7) == 0 && (reinterpret_cast<uintptr_t>(res_ptr) & 15) == 0)) &&
+        (!ro_ptr || (args->residual_out->dtype == HG_BF16 && ro_s1 == 1 && (ro_s0 & 7) == 0 &&
+                     (reinterpret_cast<uintptr_t>(ro_ptr) & 15) == 0)) &&
+        (!yo_ptr || (args->y_origin->dtype == HG_BF16 && yo_s1 == 1));
+
+    if (fast_bf16_fp8) {
+        const int fthreads = (d >= 2048) ? 512 : 256;
+        const size_t fsmem = 16 * sizeof(float) + static_cast<size_t>(d) * sizeof(uint16_t);
+        rmsnorm_bf16_fp8_g32_fast_kernel<<<grid, fthreads, fsmem, static_cast<cudaStream_t>(stream)>>>(
+            static_cast<const uint16_t*>(args->x->data),
+            static_cast<const uint16_t*>(args->w->data),
+            static_cast<const uint16_t*>(res_ptr),
+            static_cast<uint8_t*>(args->y->data),
+            static_cast<uint8_t*>(sf_ptr),
+            static_cast<uint16_t*>(ro_ptr),
+            static_cast<uint16_t*>(yo_ptr),
+            m, d,
+            args->x->stride[0], r_s0, args->y->stride[0], sf_s0, ro_s0, yo_s0,
+            args->eps, args->out_scale);
+        HG_CUDA_CHECK(cudaGetLastError());
+        return HG_OK;
+    }
 
     rmsnorm_quant_kernel<<<grid, threads, smem_bytes, static_cast<cudaStream_t>(stream)>>>(
         args->x->data,

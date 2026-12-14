@@ -303,6 +303,9 @@ int32_t b200_rt_probe_p2p_bw(int32_t src_device, int32_t dst_device, size_t byte
     HG_CUDA_RT_CHECK(cudaMalloc(&dst_buf, bytes));
     HG_CUDA_RT_CHECK(cudaMalloc(&dst_ret, bytes));
 
+    int prev_dev = src_device;
+    cudaGetDevice(&prev_dev);
+
     cudaStream_t s_fwd = nullptr;
     cudaStream_t s_rev = nullptr;
     cudaEvent_t e0 = nullptr;
@@ -312,9 +315,9 @@ int32_t b200_rt_probe_p2p_bw(int32_t src_device, int32_t dst_device, size_t byte
     cudaStreamCreateWithFlags(&s_fwd, cudaStreamNonBlocking);
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);
-    cudaEventCreate(&e_rev_done);
     cudaSetDevice(dst_device);
     cudaStreamCreateWithFlags(&s_rev, cudaStreamNonBlocking);
+    cudaEventCreate(&e_rev_done);
 
     cudaSetDevice(src_device);
     /* Warmup */
@@ -341,22 +344,30 @@ int32_t b200_rt_probe_p2p_bw(int32_t src_device, int32_t dst_device, size_t byte
     out_result->p2p_unidir_gbs = (static_cast<double>(bytes) * iters) / (uni_ms > 0.0f ? uni_ms * 1e-3 : 1e-9) / 1e9;
 
     /* Bidirectional */
+    cudaSetDevice(src_device);
     cudaEventRecord(e0, s_fwd);
+    cudaSetDevice(dst_device);
     cudaStreamWaitEvent(s_rev, e0, 0);
     for (int32_t i = 0; i < iters; ++i) {
         if (src_device == dst_device) {
             cudaMemcpyAsync(dst_buf, src_buf, bytes, cudaMemcpyDeviceToDevice, s_fwd);
             cudaMemcpyAsync(src_ret, dst_ret, bytes, cudaMemcpyDeviceToDevice, s_rev);
         } else {
+            cudaSetDevice(src_device);
             cudaMemcpyPeerAsync(dst_buf, dst_device, src_buf, src_device, bytes, s_fwd);
+            cudaSetDevice(dst_device);
             cudaMemcpyPeerAsync(src_ret, src_device, dst_ret, dst_device, bytes, s_rev);
         }
     }
+    cudaSetDevice(dst_device);
     cudaEventRecord(e_rev_done, s_rev);
+    cudaSetDevice(src_device);
     cudaStreamWaitEvent(s_fwd, e_rev_done, 0);
     cudaEventRecord(e1, s_fwd);
     cudaStreamSynchronize(s_fwd);
+    cudaSetDevice(dst_device);
     cudaStreamSynchronize(s_rev);
+    cudaSetDevice(src_device);
     float bi_ms = 0.0f;
     cudaEventElapsedTime(&bi_ms, e0, e1);
     out_result->p2p_bidir_gbs = (2.0 * static_cast<double>(bytes) * iters) / (bi_ms > 0.0f ? bi_ms * 1e-3 : 1e-9) / 1e9;
@@ -378,17 +389,21 @@ int32_t b200_rt_probe_p2p_bw(int32_t src_device, int32_t dst_device, size_t byte
     out_result->small_msg_us = (static_cast<double>(msg_ms) * 1000.0) / 100.0;
 
     cudaSetDevice(src_device);
-    cudaEventDestroy(e_rev_done);
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
     cudaStreamDestroy(s_fwd);
     cudaFree(src_buf);
     cudaFree(src_ret);
     cudaSetDevice(dst_device);
+    cudaEventDestroy(e_rev_done);
     cudaStreamDestroy(s_rev);
     cudaFree(dst_buf);
     cudaFree(dst_ret);
-    cudaSetDevice(src_device);
+    cudaSetDevice(prev_dev);
+    cudaError_t perr = cudaGetLastError();
+    if (perr != cudaSuccess) {
+        return failf(HG_ERR_BACKEND, "rt_probe_p2p_bw CUDA error: %s", cudaGetErrorString(perr));
+    }
     return HG_OK;
 }
 

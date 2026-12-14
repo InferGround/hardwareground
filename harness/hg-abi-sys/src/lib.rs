@@ -548,10 +548,16 @@ impl LoadedBackend {
             bail!("query_caps failed: {}", status_name(rc));
         }
 
+        let effective_dev = if caps.num_devices > 0 {
+            if device_id < 0 { 0 } else { device_id % caps.num_devices }
+        } else {
+            0
+        };
+
         let init_fn = vt.backend_init.context("vtable->backend_init is NULL")?;
         let c_cache = cache_dir.map(|s| CString::new(s)).transpose()?;
         let cfg = HgBackendConfig {
-            device_id,
+            device_id: effective_dev,
             deterministic: if deterministic { 1 } else { 0 },
             cache_dir: c_cache.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
             extra_json: ptr::null(),
@@ -567,7 +573,7 @@ impl LoadedBackend {
             path: abs_path,
             vtable,
             caps,
-            device_id,
+            device_id: effective_dev,
         })
     }
 

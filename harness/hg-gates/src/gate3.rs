@@ -1,5 +1,5 @@
 //! Gate 3: Empirical Roofline measurement (`beta_peak`, `F_peak`, `B_comm`,
-//! Graph-Replay median latency, MBU, MFU, and Host Gap).
+//! Graph-Replay median latency, MBU, MFU, and Host Gap) across all Phase 1 ops.
 
 use anyhow::Result;
 use hg_abi_sys::*;
@@ -7,8 +7,13 @@ use serde::Serialize;
 use std::ptr;
 use std::time::Instant;
 
-use crate::ops_data::{maybe_repack_weight, GemmNtFixture, OpId, RmsNormFixture};
-use crate::spec::SpecConfig;
+use crate::math::{f32_slice_to_bytes, i32_slice_to_bytes, u16_slice_to_bytes, Rng};
+use crate::ops_data::{
+    make_moe_fixture, maybe_repack_weight, vec_to_bf16_bytes, GemmNtFixture, OpId, RmsNormFixture,
+};
+use crate::spec::{
+    OpA2Shape, OpA3Shape, OpA4Shape, OpB2Shape, OpB3Shape, OpB4Shape, OpB5Shape, SpecConfig,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HardwareBaseline {
@@ -50,6 +55,90 @@ fn median_f64(vals: &mut [f64]) -> f64 {
         vals[n / 2]
     } else {
         0.5 * (vals[n / 2 - 1] + vals[n / 2])
+    }
+}
+
+fn measure_graph_or_eager<F>(
+    backend: &LoadedBackend,
+    stream: &Stream<'_>,
+    warmups: usize,
+    iters: usize,
+    mut launch: F,
+) -> Result<(f64, f64)>
+where
+    F: FnMut() -> Result<()>,
+{
+    for _ in 0..warmups {
+        launch()?;
+    }
+    stream.sync()?;
+
+    let graph = if backend.caps.supports_graph != 0 {
+        Some(GraphExec::capture_one(stream, || launch())?)
+    } else {
+        None
+    };
+
+    let e0 = backend.event_create()?;
+    let e1 = backend.event_create()?;
+    let mut dev_us = Vec::with_capacity(iters);
+    let wall_start = Instant::now();
+    for _ in 0..iters {
+        e0.record(stream)?;
+        if let Some(ref g) = graph {
+            g.launch(stream)?;
+        } else {
+            launch()?;
+        }
+        e1.record(stream)?;
+        stream.sync()?;
+        dev_us.push((e0.elapsed_ms(&e1)? as f64) * 1000.0);
+    }
+    let wall_total_us = wall_start.elapsed().as_secs_f64() * 1e6;
+    let sum_dev_us: f64 = dev_us.iter().sum();
+    let host_gap = if wall_total_us > sum_dev_us && wall_total_us > 0.0 {
+        (wall_total_us - sum_dev_us) / wall_total_us
+    } else {
+        0.0
+    };
+    Ok((median_f64(&mut dev_us), host_gap))
+}
+
+fn make_entry(
+    op: &str,
+    shape_name: String,
+    regime: &str,
+    med_us: f64,
+    host_gap: f64,
+    bytes: f64,
+    flops: f64,
+    beta_peak_gbs: f64,
+    f_peak_tflops: f64,
+) -> Gate3Entry {
+    let t_s = (med_us * 1e-6).max(1e-12);
+    let bw_gbs = bytes / t_s / 1e9;
+    let tflops = flops / t_s / 1e12;
+    let mbu = if beta_peak_gbs > 0.0 {
+        (bw_gbs / beta_peak_gbs).min(1.0)
+    } else {
+        0.0
+    };
+    let mfu = if f_peak_tflops > 0.0 {
+        (tflops / f_peak_tflops).min(1.0)
+    } else {
+        0.0
+    };
+    Gate3Entry {
+        op: op.into(),
+        shape_name,
+        regime: regime.into(),
+        status: "MEASURED".into(),
+        median_us: med_us,
+        host_gap_ratio: host_gap,
+        bw_gbs,
+        tflops,
+        mbu,
+        mfu,
     }
 }
 
@@ -116,43 +205,241 @@ fn time_gemm_shape(
     backend.check(unsafe { ws_fn(&ta, b_arg, &td, &mut ws_bytes) }, "gemm_nt_workspace")?;
     let ws = backend.malloc(ws_bytes)?;
 
-    // Warmup before Graph capture
-    for _ in 0..warmups {
-        backend.check(unsafe { run_fn(&ta, b_arg, &mut td, ws.ptr, ws.bytes, stream.ptr) }, "gemm_nt warmup")?;
-    }
-    stream.sync()?;
+    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+        backend.check(
+            unsafe { run_fn(&ta, b_arg, &mut td, ws.ptr, ws.bytes, stream.ptr) },
+            "gemm_nt",
+        )
+    })
+}
 
-    let graph = if backend.caps.supports_graph != 0 {
-        Some(GraphExec::capture_one(&stream, || {
-            backend.check(unsafe { run_fn(&ta, b_arg, &mut td, ws.ptr, ws.bytes, stream.ptr) }, "gemm_nt graph")
-        })?)
-    } else {
-        None
-    };
+fn time_moe_shape(
+    backend: &LoadedBackend,
+    shape: &OpA2Shape,
+    warmups: usize,
+    iters: usize,
+) -> Result<(f64, f64)> {
+    let (x_u16, w1_u16, w2_u16, offs_i32) = make_moe_fixture(
+        shape.num_experts,
+        shape.total_tokens,
+        shape.hidden,
+        shape.intermediate,
+        901 + (shape.total_tokens as u64),
+    );
+    let xb = u16_slice_to_bytes(&x_u16);
+    let w1b = u16_slice_to_bytes(&w1_u16);
+    let w2b = u16_slice_to_bytes(&w2_u16);
+    let offb = i32_slice_to_bytes(&offs_i32);
+    let stream = backend.stream_create()?;
+    let x_buf = backend.malloc(xb.len())?;
+    let w1_buf = backend.malloc(w1b.len())?;
+    let w2_buf = backend.malloc(w2b.len())?;
+    let off_buf = backend.malloc(offb.len())?;
+    let out_buf = backend.malloc(xb.len())?;
+    backend.memcpy_h2d_sync(&x_buf, &xb, &stream)?;
+    backend.memcpy_h2d_sync(&w1_buf, &w1b, &stream)?;
+    backend.memcpy_h2d_sync(&w2_buf, &w2b, &stream)?;
+    backend.memcpy_h2d_sync(&off_buf, &offb, &stream)?;
 
-    let e0 = backend.event_create()?;
-    let e1 = backend.event_create()?;
-    let mut dev_us = Vec::with_capacity(iters);
-    let wall_start = Instant::now();
-    for _ in 0..iters {
-        e0.record(&stream)?;
-        if let Some(ref g) = graph {
-            g.launch(&stream)?;
-        } else {
-            backend.check(unsafe { run_fn(&ta, b_arg, &mut td, ws.ptr, ws.bytes, stream.ptr) }, "gemm_nt run")?;
+    let tx = HgTensor::row_major_2d(x_buf.ptr, shape.total_tokens, shape.hidden, HG_BF16);
+    let tw1 = HgTensor::row_major_3d(
+        w1_buf.ptr,
+        shape.num_experts,
+        2 * shape.intermediate,
+        shape.hidden,
+        HG_BF16,
+    );
+    let tw2 = HgTensor::row_major_3d(
+        w2_buf.ptr,
+        shape.num_experts,
+        shape.hidden,
+        shape.intermediate,
+        HG_BF16,
+    );
+    let toff = HgTensor::row_major_1d(off_buf.ptr, shape.num_experts + 1, HG_I32);
+    let mut tout = HgTensor::row_major_2d(out_buf.ptr, shape.total_tokens, shape.hidden, HG_BF16);
+
+    let ws_fn = backend.vt().moe_grouped_gemm_workspace.unwrap();
+    let run_fn = backend.vt().moe_grouped_gemm.unwrap();
+    let mut ws_bytes = 0usize;
+    backend.check(
+        unsafe { ws_fn(&tx, &tw1, &tw2, &toff, &tout, &mut ws_bytes) },
+        "moe_grouped_gemm_workspace",
+    )?;
+    let ws = backend.malloc(ws_bytes)?;
+
+    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+        backend.check(
+            unsafe { run_fn(&tx, &tw1, &tw2, &toff, &mut tout, 0.0, ws.ptr, ws.bytes, stream.ptr) },
+            "moe_grouped_gemm",
+        )
+    })
+}
+
+fn time_mla_shape(
+    backend: &LoadedBackend,
+    spec: &SpecConfig,
+    shape: &OpA3Shape,
+    warmups: usize,
+    iters: usize,
+) -> Result<(f64, f64)> {
+    let total_q = shape.batch * shape.seq_q;
+    let skv = shape.seq_kv;
+    let hq = shape.n_heads;
+    let hd = shape.head_dim;
+    let rd = shape.rope_dim;
+    let topk = shape.topk;
+
+    let mut rng = Rng::new(1003 + (total_q as u64));
+    let qb = vec_to_bf16_bytes(&(0..(total_q * hq * hd) as usize).map(|_| rng.next_f32(-0.5, 0.5)).collect::<Vec<_>>());
+    let kvb = vec_to_bf16_bytes(&(0..(skv * hd) as usize).map(|_| rng.next_f32(-0.5, 0.5)).collect::<Vec<_>>());
+    let mut idx = vec![0i32; (total_q * topk) as usize];
+    for t in 0..(total_q as usize) {
+        for j in 0..(topk as usize) {
+            idx[t * (topk as usize) + j] = ((t * 13 + j) % (skv as usize)) as i32;
         }
-        e1.record(&stream)?;
-        stream.sync()?;
-        dev_us.push((e0.elapsed_ms(&e1)? as f64) * 1000.0);
     }
-    let wall_total_us = wall_start.elapsed().as_secs_f64() * 1e6;
-    let sum_dev_us: f64 = dev_us.iter().sum();
-    let host_gap = if wall_total_us > sum_dev_us && wall_total_us > 0.0 {
-        (wall_total_us - sum_dev_us) / wall_total_us
-    } else {
-        0.0
+    let pos: Vec<i32> = (0..total_q as i32).collect();
+    let max_pos = (total_q + 8) as usize;
+    let mut cs = vec![0.0f32; max_pos * (rd as usize)];
+    for p in 0..max_pos {
+        for j in 0..(rd as usize / 2) {
+            let ang = (p as f32) * (1.0f32 / (10000.0f32.powf((2 * j) as f32 / (rd as f32))));
+            cs[p * (rd as usize) + j] = ang.cos();
+            cs[p * (rd as usize) + (rd as usize / 2) + j] = ang.sin();
+        }
+    }
+
+    let stream = backend.stream_create()?;
+    let q_buf = backend.malloc(qb.len())?;
+    let kv_buf = backend.malloc(kvb.len())?;
+    let idx_buf = backend.malloc(idx.len() * 4)?;
+    let pos_buf = backend.malloc(pos.len() * 4)?;
+    let cs_buf = backend.malloc(cs.len() * 4)?;
+    let out_buf = backend.malloc(qb.len())?;
+    let lse_buf = backend.malloc((total_q * hq * 4) as usize)?;
+    backend.memcpy_h2d_sync(&q_buf, &qb, &stream)?;
+    backend.memcpy_h2d_sync(&kv_buf, &kvb, &stream)?;
+    backend.memcpy_h2d_sync(&idx_buf, &i32_slice_to_bytes(&idx), &stream)?;
+    backend.memcpy_h2d_sync(&pos_buf, &i32_slice_to_bytes(&pos), &stream)?;
+    backend.memcpy_h2d_sync(&cs_buf, &f32_slice_to_bytes(&cs), &stream)?;
+
+    let tq = HgTensor::row_major_3d(q_buf.ptr, total_q, hq, hd, HG_BF16);
+    let tkv = HgTensor::row_major_3d(kv_buf.ptr, skv, 1, hd, HG_BF16);
+    let tidx = HgTensor::row_major_3d(idx_buf.ptr, total_q, 1, topk, HG_I32);
+    let tpos = HgTensor::row_major_1d(pos_buf.ptr, total_q, HG_I32);
+    let tcs = HgTensor::row_major_2d(cs_buf.ptr, max_pos as i64, rd, HG_F32);
+    let mut tout = HgTensor::row_major_3d(out_buf.ptr, total_q, hq, hd, HG_BF16);
+    let mut tlse = HgTensor::row_major_2d(lse_buf.ptr, total_q, hq, HG_F32);
+
+    let args = HgMlaArgs {
+        q: &tq,
+        kv: &tkv,
+        indices: &tidx,
+        topk_length: ptr::null(),
+        page_table: ptr::null(),
+        seq_lens: ptr::null(),
+        cu_seqlens_q: ptr::null(),
+        token_positions: &tpos,
+        cos_sin_cache: &tcs,
+        attn_sink: ptr::null(),
+        out: &mut tout,
+        softmax_lse: &mut tlse,
+        sm_scale: (hd as f32).powf(-0.5),
+        rms_norm_eps: spec.meta.rms_norm_eps,
+        enable_q_norm: 1,
+        sliding_window: shape.sliding_window as i32,
+        rope_dim: rd as i32,
+        is_causal: 1,
+        is_decode: if shape.is_decode { 1 } else { 0 },
+        reserved: 0,
     };
-    Ok((median_f64(&mut dev_us), host_gap))
+
+    let (ws_fn, run_fn) = if shape.is_decode {
+        (
+            backend.vt().mla_decode_workspace.unwrap(),
+            backend.vt().mla_decode.unwrap(),
+        )
+    } else {
+        (
+            backend.vt().mla_prefill_workspace.unwrap(),
+            backend.vt().mla_prefill.unwrap(),
+        )
+    };
+    let mut ws_bytes = 0usize;
+    backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "mla_workspace")?;
+    let ws = backend.malloc(ws_bytes)?;
+
+    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+        backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "mla")
+    })
+}
+
+fn time_indexer_shape(
+    backend: &LoadedBackend,
+    shape: &OpA4Shape,
+    warmups: usize,
+    iters: usize,
+) -> Result<(f64, f64)> {
+    let (sq, skv, nh, hd, topk) = (
+        shape.seq_q,
+        shape.seq_kv,
+        shape.n_heads,
+        shape.head_dim,
+        shape.topk as i32,
+    );
+    let mut rng = Rng::new(1104 + (sq as u64));
+    let qb = vec_to_bf16_bytes(&(0..(sq * nh * hd) as usize).map(|_| rng.next_f32(-0.5, 0.5)).collect::<Vec<_>>());
+    let kb = vec_to_bf16_bytes(&(0..(skv * hd) as usize).map(|_| rng.next_f32(-0.5, 0.5)).collect::<Vec<_>>());
+    let wb = vec_to_bf16_bytes(&(0..(sq * nh) as usize).map(|_| rng.next_f32(0.1, 1.0)).collect::<Vec<_>>());
+    let starts = vec![0i32; sq as usize];
+    let ends = vec![skv as i32; sq as usize];
+
+    let stream = backend.stream_create()?;
+    let q_buf = backend.malloc(qb.len())?;
+    let k_buf = backend.malloc(kb.len())?;
+    let w_buf = backend.malloc(wb.len())?;
+    let st_buf = backend.malloc(starts.len() * 4)?;
+    let en_buf = backend.malloc(ends.len() * 4)?;
+    let sc_buf = backend.malloc((sq * skv * 2) as usize)?;
+    let out_buf = backend.malloc((sq * (topk as i64) * 4) as usize)?;
+    backend.memcpy_h2d_sync(&q_buf, &qb, &stream)?;
+    backend.memcpy_h2d_sync(&k_buf, &kb, &stream)?;
+    backend.memcpy_h2d_sync(&w_buf, &wb, &stream)?;
+    backend.memcpy_h2d_sync(&st_buf, &i32_slice_to_bytes(&starts), &stream)?;
+    backend.memcpy_h2d_sync(&en_buf, &i32_slice_to_bytes(&ends), &stream)?;
+
+    let tq = HgTensor::row_major_3d(q_buf.ptr, sq, nh, hd, HG_BF16);
+    let tk = HgTensor::row_major_2d(k_buf.ptr, skv, hd, HG_BF16);
+    let tw = HgTensor::row_major_2d(w_buf.ptr, sq, nh, HG_BF16);
+    let tst = HgTensor::row_major_1d(st_buf.ptr, sq, HG_I32);
+    let ten = HgTensor::row_major_1d(en_buf.ptr, sq, HG_I32);
+    let mut tsc = HgTensor::row_major_2d(sc_buf.ptr, sq, skv, HG_BF16);
+    let mut tout = HgTensor::row_major_2d(out_buf.ptr, sq, topk as i64, HG_I32);
+
+    let args = HgIndexerArgs {
+        q: &tq,
+        k: &tk,
+        weights: &tw,
+        cu_seq_len_k_start: &tst,
+        cu_seq_len_k_end: &ten,
+        scores: &mut tsc,
+        topk_indices: &mut tout,
+        top_k: topk,
+        reserved: 0,
+        softmax_scale: (hd as f32).powf(-0.5),
+        head_scale: 1.0 / (nh as f32),
+    };
+
+    let ws_fn = backend.vt().indexer_topk_workspace.unwrap();
+    let run_fn = backend.vt().indexer_topk.unwrap();
+    let mut ws_bytes = 0usize;
+    backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "indexer_topk_workspace")?;
+    let ws = backend.malloc(ws_bytes)?;
+
+    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+        backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "indexer_topk")
+    })
 }
 
 fn time_rmsnorm_shape(
@@ -166,11 +453,19 @@ fn time_rmsnorm_shape(
     warmups: usize,
     iters: usize,
 ) -> Result<(f64, f64)> {
-    let fix = RmsNormFixture::generate(m, d, group_size, do_quant, has_residual, spec.meta.rms_norm_eps, 888 + (m as u64));
+    let fix = RmsNormFixture::generate(
+        m,
+        d,
+        group_size,
+        do_quant,
+        has_residual,
+        spec.meta.rms_norm_eps,
+        888 + (m as u64),
+    );
     let stream = backend.stream_create()?;
-    let xb = crate::math::u16_slice_to_bytes(&fix.x_u16);
-    let wb = crate::math::u16_slice_to_bytes(&fix.w_u16);
-    let rb = crate::math::u16_slice_to_bytes(&fix.res_u16);
+    let xb = u16_slice_to_bytes(&fix.x_u16);
+    let wb = u16_slice_to_bytes(&fix.w_u16);
+    let rb = u16_slice_to_bytes(&fix.res_u16);
 
     let x_buf = backend.malloc(xb.len())?;
     let w_buf = backend.malloc(wb.len())?;
@@ -236,42 +531,275 @@ fn time_rmsnorm_shape(
     backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "rmsnorm_quant_workspace")?;
     let ws = backend.malloc(ws_bytes)?;
 
-    for _ in 0..warmups {
-        backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "rmsnorm_quant warmup")?;
-    }
-    stream.sync()?;
+    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+        backend.check(
+            unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) },
+            "rmsnorm_quant",
+        )
+    })
+}
 
-    let graph = if backend.caps.supports_graph != 0 {
-        Some(GraphExec::capture_one(&stream, || {
-            backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "rmsnorm_quant graph")
-        })?)
-    } else {
-        None
-    };
-
-    let e0 = backend.event_create()?;
-    let e1 = backend.event_create()?;
-    let mut dev_us = Vec::with_capacity(iters);
-    let wall_start = Instant::now();
-    for _ in 0..iters {
-        e0.record(&stream)?;
-        if let Some(ref g) = graph {
-            g.launch(&stream)?;
-        } else {
-            backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "rmsnorm_quant run")?;
+fn time_kv_norm_shape(
+    backend: &LoadedBackend,
+    spec: &SpecConfig,
+    shape: &OpB2Shape,
+    warmups: usize,
+    iters: usize,
+) -> Result<(f64, f64)> {
+    let (n, d, rd) = (shape.n, shape.d, shape.rope_dim);
+    let mut rng = Rng::new(1202 + (n as u64));
+    let kvb = vec_to_bf16_bytes(&(0..(n * d) as usize).map(|_| rng.next_f32(-1.0, 1.0)).collect::<Vec<_>>());
+    let wb = vec_to_bf16_bytes(&(0..d as usize).map(|_| rng.next_f32(0.5, 1.5)).collect::<Vec<_>>());
+    let pos: Vec<i32> = (0..n as i32).collect();
+    let max_pos = (n + 8) as usize;
+    let mut cs = vec![0.0f32; max_pos * (rd as usize)];
+    for p in 0..max_pos {
+        for j in 0..(rd as usize / 2) {
+            let ang = (p as f32) * 0.01f32 * ((j + 1) as f32);
+            cs[p * (rd as usize) + j] = ang.cos();
+            cs[p * (rd as usize) + (rd as usize / 2) + j] = ang.sin();
         }
-        e1.record(&stream)?;
-        stream.sync()?;
-        dev_us.push((e0.elapsed_ms(&e1)? as f64) * 1000.0);
     }
-    let wall_total_us = wall_start.elapsed().as_secs_f64() * 1e6;
-    let sum_dev_us: f64 = dev_us.iter().sum();
-    let host_gap = if wall_total_us > sum_dev_us && wall_total_us > 0.0 {
-        (wall_total_us - sum_dev_us) / wall_total_us
-    } else {
-        0.0
+    let slots: Vec<i32> = (0..n as i32).collect();
+    let block_size = 64i64;
+    let blocks = (n + block_size - 1) / block_size;
+
+    let stream = backend.stream_create()?;
+    let kv_buf = backend.malloc(kvb.len())?;
+    let w_buf = backend.malloc(wb.len())?;
+    let pos_buf = backend.malloc(pos.len() * 4)?;
+    let cs_buf = backend.malloc(cs.len() * 4)?;
+    let out_buf = backend.malloc(kvb.len())?;
+    let cache_buf = backend.malloc((blocks * block_size * 528) as usize)?;
+    let slot_buf = backend.malloc(slots.len() * 4)?;
+    backend.memcpy_h2d_sync(&kv_buf, &kvb, &stream)?;
+    backend.memcpy_h2d_sync(&w_buf, &wb, &stream)?;
+    backend.memcpy_h2d_sync(&pos_buf, &i32_slice_to_bytes(&pos), &stream)?;
+    backend.memcpy_h2d_sync(&cs_buf, &f32_slice_to_bytes(&cs), &stream)?;
+    backend.memcpy_h2d_sync(&slot_buf, &i32_slice_to_bytes(&slots), &stream)?;
+
+    let tkv = HgTensor::row_major_3d(kv_buf.ptr, n, 1, d, HG_BF16);
+    let tw = HgTensor::row_major_1d(w_buf.ptr, d, HG_BF16);
+    let tpos = HgTensor::row_major_1d(pos_buf.ptr, n, HG_I32);
+    let tcs = HgTensor::row_major_2d(cs_buf.ptr, max_pos as i64, rd as i64, HG_F32);
+    let mut tout = HgTensor::row_major_3d(out_buf.ptr, n, 1, d, HG_BF16);
+    let mut tcache = HgTensor::row_major_3d(cache_buf.ptr, blocks, block_size, 528, HG_U8);
+    let tslot = HgTensor::row_major_1d(slot_buf.ptr, n, HG_I32);
+
+    let args = HgKvNormRopeArgs {
+        kv: &tkv,
+        weight: &tw,
+        positions: &tpos,
+        cos_sin_cache: &tcs,
+        out: &mut tout,
+        kv_cache: &mut tcache,
+        slot_mapping: &tslot,
+        norm_eps: spec.meta.rms_norm_eps,
+        rope_dim: rd,
+        rope_offset: (d as i32) - rd,
+        cast_back: shape.cast_back,
+        group_size: 32,
+        reserved: 0,
     };
-    Ok((median_f64(&mut dev_us), host_gap))
+
+    let ws_fn = backend.vt().kv_norm_rope_write_workspace.unwrap();
+    let run_fn = backend.vt().kv_norm_rope_write.unwrap();
+    let mut ws_bytes = 0usize;
+    backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "kv_norm_rope_write_workspace")?;
+    let ws = backend.malloc(ws_bytes)?;
+
+    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+        backend.check(
+            unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) },
+            "kv_norm_rope_write",
+        )
+    })
+}
+
+fn time_router_shape(
+    backend: &LoadedBackend,
+    shape: &OpB3Shape,
+    warmups: usize,
+    iters: usize,
+) -> Result<(f64, f64)> {
+    let (t, e, h, k) = (shape.tokens, shape.num_experts, shape.hidden, shape.num_topk);
+    let mut rng = Rng::new(1303 + (t as u64));
+    let xb = vec_to_bf16_bytes(&(0..(t * h) as usize).map(|_| rng.next_f32(-0.5, 0.5)).collect::<Vec<_>>());
+    let wb = vec_to_bf16_bytes(&(0..(e * h) as usize).map(|_| rng.next_f32(-0.2, 0.2)).collect::<Vec<_>>());
+    let bias: Vec<f32> = (0..e as usize).map(|_| rng.next_f32(-0.1, 0.1)).collect();
+
+    let stream = backend.stream_create()?;
+    let x_buf = backend.malloc(xb.len())?;
+    let w_buf = backend.malloc(wb.len())?;
+    let b_buf = backend.malloc(bias.len() * 4)?;
+    let idx_buf = backend.malloc((t * (k as i64) * 4) as usize)?;
+    let wt_buf = backend.malloc((t * (k as i64) * 4) as usize)?;
+    backend.memcpy_h2d_sync(&x_buf, &xb, &stream)?;
+    backend.memcpy_h2d_sync(&w_buf, &wb, &stream)?;
+    backend.memcpy_h2d_sync(&b_buf, &f32_slice_to_bytes(&bias), &stream)?;
+
+    let tx = HgTensor::row_major_2d(x_buf.ptr, t, h, HG_BF16);
+    let tw = HgTensor::row_major_2d(w_buf.ptr, e, h, HG_BF16);
+    let tb = HgTensor::row_major_1d(b_buf.ptr, e, HG_F32);
+    let mut tidx = HgTensor::row_major_2d(idx_buf.ptr, t, k as i64, HG_I32);
+    let mut twt = HgTensor::row_major_2d(wt_buf.ptr, t, k as i64, HG_F32);
+
+    let args = HgMoeGateArgs {
+        x: &tx,
+        weight: &tw,
+        bias: &tb,
+        mask: ptr::null(),
+        topk_idx: &mut tidx,
+        topk_weights: &mut twt,
+        expert_counts: ptr::null_mut(),
+        permute_indices: ptr::null_mut(),
+        num_topk: k,
+        routed_scaling_factor: 2.5,
+    };
+
+    let ws_fn = backend.vt().moe_router_gate_workspace.unwrap();
+    let run_fn = backend.vt().moe_router_gate.unwrap();
+    let mut ws_bytes = 0usize;
+    backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "moe_router_gate_workspace")?;
+    let ws = backend.malloc(ws_bytes)?;
+
+    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+        backend.check(
+            unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) },
+            "moe_router_gate",
+        )
+    })
+}
+
+fn time_mhc_shape(
+    backend: &LoadedBackend,
+    spec: &SpecConfig,
+    shape: &OpB4Shape,
+    warmups: usize,
+    iters: usize,
+) -> Result<(f64, f64)> {
+    let (n, h) = (shape.tokens, shape.hidden);
+    let mut rng = Rng::new(1404 + (n as u64));
+    let trb = vec_to_bf16_bytes(&(0..(n * 4 * h) as usize).map(|_| rng.next_f32(-0.5, 0.5)).collect::<Vec<_>>());
+    let im: Vec<f32> = (0..(n * 24) as usize).map(|_| rng.next_f32(-0.2, 0.2)).collect();
+    let sc = vec![0.1f32, 0.1f32, 0.1f32];
+    let base: Vec<f32> = (0..24).map(|_| rng.next_f32(-0.1, 0.1)).collect();
+    let loutb = vec_to_bf16_bytes(&(0..(n * h) as usize).map(|_| rng.next_f32(-0.5, 0.5)).collect::<Vec<_>>());
+
+    let stream = backend.stream_create()?;
+    let tr_buf = backend.malloc(trb.len())?;
+    let im_buf = backend.malloc(im.len() * 4)?;
+    let sc_buf = backend.malloc(12)?;
+    let bs_buf = backend.malloc(24 * 4)?;
+    let pre_buf = backend.malloc((n * 4 * 4) as usize)?;
+    let post_buf = backend.malloc((n * 4 * 4) as usize)?;
+    let comb_buf = backend.malloc((n * 16 * 4) as usize)?;
+    let mix_buf = backend.malloc(loutb.len())?;
+    let lout_buf = backend.malloc(loutb.len())?;
+    let out_buf = backend.malloc(trb.len())?;
+
+    backend.memcpy_h2d_sync(&tr_buf, &trb, &stream)?;
+    backend.memcpy_h2d_sync(&im_buf, &f32_slice_to_bytes(&im), &stream)?;
+    backend.memcpy_h2d_sync(&sc_buf, &f32_slice_to_bytes(&sc), &stream)?;
+    backend.memcpy_h2d_sync(&bs_buf, &f32_slice_to_bytes(&base), &stream)?;
+    backend.memcpy_h2d_sync(&lout_buf, &loutb, &stream)?;
+
+    let ttr = HgTensor::row_major_3d(tr_buf.ptr, n, 4, h, HG_BF16);
+    let tim = HgTensor::row_major_2d(im_buf.ptr, n, 24, HG_F32);
+    let tsc = HgTensor::row_major_1d(sc_buf.ptr, 3, HG_F32);
+    let tbs = HgTensor::row_major_1d(bs_buf.ptr, 24, HG_F32);
+    let mut tpre = HgTensor::row_major_2d(pre_buf.ptr, n, 4, HG_F32);
+    let mut tpost = HgTensor::row_major_2d(post_buf.ptr, n, 4, HG_F32);
+    let mut tcomb = HgTensor::row_major_3d(comb_buf.ptr, n, 4, 4, HG_F32);
+    let mut tmix = HgTensor::row_major_2d(mix_buf.ptr, n, h, HG_BF16);
+    let tlout = HgTensor::row_major_2d(lout_buf.ptr, n, h, HG_BF16);
+    let mut tout = HgTensor::row_major_3d(out_buf.ptr, n, 4, h, HG_BF16);
+
+    let pre_args = HgMhcPreArgs {
+        x_trunk: &ttr,
+        input_mixes: &tim,
+        mhc_scale: &tsc,
+        mhc_base: &tbs,
+        pre_mix: &mut tpre,
+        post_mix: &mut tpost,
+        comb_sinkhorn: &mut tcomb,
+        out_mixed: &mut tmix,
+        sinkhorn_eps: spec.meta.hc_eps,
+        sinkhorn_iters: shape.sinkhorn_iters,
+    };
+    let post_args = HgMhcPostArgs {
+        comb_sinkhorn: &tcomb,
+        residual: &ttr,
+        post_mix: &tpost,
+        layer_out: &tlout,
+        out_trunk: &mut tout,
+    };
+
+    let pre_ws = backend.vt().mhc_pre_mix_workspace.unwrap();
+    let pre_fn = backend.vt().mhc_pre_mix.unwrap();
+    let post_fn = backend.vt().mhc_post_mix.unwrap();
+    let mut ws_bytes = 0usize;
+    backend.check(unsafe { pre_ws(&pre_args, &mut ws_bytes) }, "mhc_pre_mix_workspace")?;
+    let ws = backend.malloc(ws_bytes)?;
+
+    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+        backend.check(
+            unsafe { pre_fn(&pre_args, ws.ptr, ws.bytes, stream.ptr) },
+            "mhc_pre_mix",
+        )?;
+        backend.check(
+            unsafe { post_fn(&post_args, ptr::null_mut(), 0, stream.ptr) },
+            "mhc_post_mix",
+        )
+    })
+}
+
+fn time_sampling_shape(
+    backend: &LoadedBackend,
+    shape: &OpB5Shape,
+    warmups: usize,
+    iters: usize,
+) -> Result<(f64, f64)> {
+    let (b, v) = (shape.batch, shape.vocab);
+    let mut rng = Rng::new(1505 + (b as u64));
+    let lb = vec_to_bf16_bytes(&(0..(b * v) as usize).map(|_| rng.next_f32(-4.0, 4.0)).collect::<Vec<_>>());
+    let stream = backend.stream_create()?;
+    let l_buf = backend.malloc(lb.len())?;
+    let i1_buf = backend.malloc((b * 4) as usize)?;
+    let i2_buf = backend.malloc((b * 4) as usize)?;
+    let v1_buf = backend.malloc((b * 4) as usize)?;
+    let v2_buf = backend.malloc((b * 4) as usize)?;
+    let nf_buf = backend.malloc((b * 4) as usize)?;
+    backend.memcpy_h2d_sync(&l_buf, &lb, &stream)?;
+
+    let tl = HgTensor::row_major_2d(l_buf.ptr, b, v, HG_BF16);
+    let mut ti1 = HgTensor::row_major_1d(i1_buf.ptr, b, HG_I32);
+    let mut ti2 = HgTensor::row_major_1d(i2_buf.ptr, b, HG_I32);
+    let mut tv1 = HgTensor::row_major_1d(v1_buf.ptr, b, HG_F32);
+    let mut tv2 = HgTensor::row_major_1d(v2_buf.ptr, b, HG_F32);
+    let mut tnf = HgTensor::row_major_1d(nf_buf.ptr, b, HG_I32);
+
+    let args = HgSamplingTop2Args {
+        logits: &tl,
+        top1_index: &mut ti1,
+        top2_index: &mut ti2,
+        top1_value: &mut tv1,
+        top2_value: &mut tv2,
+        nonfinite: &mut tnf,
+    };
+
+    let ws_fn = backend.vt().sampling_top2_workspace.unwrap();
+    let run_fn = backend.vt().sampling_top2.unwrap();
+    let mut ws_bytes = 0usize;
+    backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "sampling_top2_workspace")?;
+    let ws = backend.malloc(ws_bytes)?;
+
+    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+        backend.check(
+            unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) },
+            "sampling_top2",
+        )
+    })
 }
 
 pub fn run_gate3(
@@ -295,7 +823,10 @@ pub fn run_gate3(
         let mut samples = Vec::new();
         for _ in 0..3 {
             let mut gbs = 0.0f64;
-            backend.check(unsafe { probe(backend.device_id, probe_bytes, 3, &mut gbs) }, "rt_probe_hbm_read_bw")?;
+            backend.check(
+                unsafe { probe(backend.device_id, probe_bytes, 3, &mut gbs) },
+                "rt_probe_hbm_read_bw",
+            )?;
             samples.push(gbs);
         }
         beta_peak_gbs = median_f64(&mut samples).max(1e-6);
@@ -309,7 +840,7 @@ pub fn run_gate3(
         if backend.caps.supports_p2p != 0 && backend.caps.num_devices >= 2 {
             let dst = (backend.device_id + 1) % backend.caps.num_devices;
             let mut res = HgP2pProbeResult::default();
-            if unsafe { p2p(backend.device_id, dst, 16 * 1024 * 1024, 5, &mut res) } == HG_OK {
+            if unsafe { p2p(backend.device_id, dst, 64 * 1024 * 1024, 5, &mut res) } == HG_OK {
                 b_comm_uni = Some(res.p2p_unidir_gbs);
                 b_comm_bi = Some(res.p2p_bidir_gbs);
                 lat_4k = Some(res.small_msg_us);
@@ -343,7 +874,8 @@ pub fn run_gate3(
                 if is_fp8 && (backend.caps.supported_quants & HG_QUANT_FP8_UE8M0_32X32) == 0 {
                     continue;
                 }
-                let (med_us, host_gap) = time_gemm_shape(backend, shape.m, shape.n, shape.k, is_fp8, warmups, iters)?;
+                let (med_us, host_gap) =
+                    time_gemm_shape(backend, shape.m, shape.n, shape.k, is_fp8, warmups, iters)?;
                 let flops = 2.0 * (shape.m as f64) * (shape.n as f64) * (shape.k as f64);
                 let elem_ab = if is_fp8 { 1.0 } else { 2.0 };
                 let sf_bytes = if is_fp8 {
@@ -355,25 +887,94 @@ pub fn run_gate3(
                     + (shape.n * shape.k) as f64 * elem_ab
                     + (shape.m * shape.n) as f64 * 2.0
                     + sf_bytes;
-                let t_s = (med_us * 1e-6).max(1e-12);
-                let bw_gbs = bytes / t_s / 1e9;
-                let tflops = flops / t_s / 1e12;
                 let f_denom = if is_fp8 { f_peak_fp8 } else { f_peak_bf16 };
-                let mbu = (bw_gbs / beta_peak_gbs).min(1.0);
-                let mfu = if f_denom > 0.0 { (tflops / f_denom).min(1.0) } else { 0.0 };
-                entries.push(Gate3Entry {
-                    op: "OP-A1".into(),
-                    shape_name: format!("{}_{}", shape.name, dt),
-                    regime: shape.regime.clone(),
-                    status: "MEASURED".into(),
-                    median_us: med_us,
-                    host_gap_ratio: host_gap,
-                    bw_gbs,
-                    tflops,
-                    mbu,
-                    mfu,
-                });
+                entries.push(make_entry(
+                    "OP-A1",
+                    format!("{}_{}", shape.name, dt),
+                    &shape.regime,
+                    med_us,
+                    host_gap,
+                    bytes,
+                    flops,
+                    beta_peak_gbs,
+                    f_denom,
+                ));
             }
+        }
+    }
+
+    if !is_cpu && ops.contains(&OpId::OpA2) && backend.vt().moe_grouped_gemm.is_some() {
+        for shape in &spec.op_a2 {
+            let (med_us, host_gap) = time_moe_shape(backend, shape, warmups, iters)?;
+            let flops = 6.0
+                * (shape.total_tokens as f64)
+                * (shape.hidden as f64)
+                * (shape.intermediate as f64);
+            let active_experts = (shape.num_experts as f64).min(shape.total_tokens as f64);
+            let bytes = (shape.total_tokens * shape.hidden * 4) as f64
+                + active_experts * (3 * shape.intermediate * shape.hidden * 2) as f64;
+            entries.push(make_entry(
+                "OP-A2",
+                shape.name.clone(),
+                &shape.regime,
+                med_us,
+                host_gap,
+                bytes,
+                flops,
+                beta_peak_gbs,
+                f_peak_bf16,
+            ));
+        }
+    }
+
+    if !is_cpu && ops.contains(&OpId::OpA3) && backend.vt().mla_prefill.is_some() {
+        for shape in &spec.op_a3 {
+            let (med_us, host_gap) = time_mla_shape(backend, spec, shape, warmups, iters)?;
+            let total_q = shape.batch * shape.seq_q;
+            let flops = 4.0
+                * (total_q as f64)
+                * (shape.n_heads as f64)
+                * (shape.topk as f64)
+                * (shape.head_dim as f64);
+            let bytes = ((total_q * shape.n_heads * shape.head_dim * 4)
+                + (total_q * shape.topk * shape.head_dim * 2)) as f64;
+            entries.push(make_entry(
+                "OP-A3",
+                shape.name.clone(),
+                &shape.regime,
+                med_us,
+                host_gap,
+                bytes,
+                flops,
+                beta_peak_gbs,
+                f_peak_bf16,
+            ));
+        }
+    }
+
+    if !is_cpu && ops.contains(&OpId::OpA4) && backend.vt().indexer_topk.is_some() {
+        for shape in &spec.op_a4 {
+            let (med_us, host_gap) = time_indexer_shape(backend, shape, warmups, iters)?;
+            let flops = 2.0
+                * (shape.seq_q as f64)
+                * (shape.seq_kv as f64)
+                * (shape.n_heads as f64)
+                * (shape.head_dim as f64);
+            let bytes = ((shape.seq_q * shape.n_heads * shape.head_dim * 2)
+                + (shape.seq_kv * shape.head_dim * 2)
+                + (shape.seq_q * shape.seq_kv * 2)
+                + (shape.seq_q * shape.topk * 4)) as f64;
+            entries.push(make_entry(
+                "OP-A4",
+                shape.name.clone(),
+                &shape.regime,
+                med_us,
+                host_gap,
+                bytes,
+                flops,
+                beta_peak_gbs,
+                f_peak_bf16,
+            ));
         }
     }
 
@@ -393,33 +994,105 @@ pub fn run_gate3(
                 warmups,
                 iters,
             )?;
-            let mut bytes = (shape.m * shape.d * 2) as f64; // read x
+            let mut bytes = (shape.m * shape.d * 2) as f64;
             if shape.has_residual {
-                bytes += (shape.m * shape.d * 2 * 2) as f64; // read residual + write residual_out
+                bytes += (shape.m * shape.d * 4) as f64;
             }
             if shape.do_quant {
-                bytes += (shape.m * shape.d) as f64; // write fp8 y
-                bytes += (shape.m * shape.d * 2) as f64; // write bf16 y_origin
-                bytes += (shape.m * shape.d / (shape.group_size as i64)) as f64; // write sf
+                bytes += (shape.m * shape.d) as f64;
+                bytes += (shape.m * shape.d * 2) as f64;
+                bytes += (shape.m * shape.d / (shape.group_size as i64)) as f64;
             } else {
-                bytes += (shape.m * shape.d * 2) as f64; // write bf16 y
+                bytes += (shape.m * shape.d * 2) as f64;
             }
-            bytes += (shape.d * 2) as f64; // read w
-            let t_s = (med_us * 1e-6).max(1e-12);
-            let bw_gbs = bytes / t_s / 1e9;
-            let mbu = (bw_gbs / beta_peak_gbs).min(1.0);
-            entries.push(Gate3Entry {
-                op: "OP-B1".into(),
-                shape_name: shape.name.clone(),
-                regime: shape.regime.clone(),
-                status: "MEASURED".into(),
-                median_us: med_us,
-                host_gap_ratio: host_gap,
-                bw_gbs,
-                tflops: 0.0,
-                mbu,
-                mfu: 0.0,
-            });
+            bytes += (shape.d * 2) as f64;
+            entries.push(make_entry(
+                "OP-B1",
+                shape.name.clone(),
+                &shape.regime,
+                med_us,
+                host_gap,
+                bytes,
+                0.0,
+                beta_peak_gbs,
+                0.0,
+            ));
+        }
+    }
+
+    if !is_cpu && ops.contains(&OpId::OpB2) && backend.vt().kv_norm_rope_write.is_some() {
+        for shape in &spec.op_b2 {
+            let (med_us, host_gap) = time_kv_norm_shape(backend, spec, shape, warmups, iters)?;
+            let bytes = ((shape.n * shape.d * 4) + (shape.n * 528) + (shape.d * 2)) as f64;
+            entries.push(make_entry(
+                "OP-B2",
+                shape.name.clone(),
+                &shape.regime,
+                med_us,
+                host_gap,
+                bytes,
+                0.0,
+                beta_peak_gbs,
+                0.0,
+            ));
+        }
+    }
+
+    if !is_cpu && ops.contains(&OpId::OpB3) && backend.vt().moe_router_gate.is_some() {
+        for shape in &spec.op_b3 {
+            let (med_us, host_gap) = time_router_shape(backend, shape, warmups, iters)?;
+            let flops = 2.0 * (shape.tokens as f64) * (shape.num_experts as f64) * (shape.hidden as f64);
+            let bytes = ((shape.tokens * shape.hidden * 2)
+                + (shape.num_experts * shape.hidden * 2)
+                + (shape.tokens * (shape.num_topk as i64) * 8)) as f64;
+            entries.push(make_entry(
+                "OP-B3",
+                shape.name.clone(),
+                &shape.regime,
+                med_us,
+                host_gap,
+                bytes,
+                flops,
+                beta_peak_gbs,
+                f_peak_bf16,
+            ));
+        }
+    }
+
+    if !is_cpu && ops.contains(&OpId::OpB4) && backend.vt().mhc_pre_mix.is_some() {
+        for shape in &spec.op_b4 {
+            let (med_us, host_gap) = time_mhc_shape(backend, spec, shape, warmups, iters)?;
+            // Pre reads x_trunk (4*H*2) + writes out_mixed (H*2); post reads x_trunk (4*H*2) + layer_out (H*2) + writes out_trunk (4*H*2)
+            let bytes = (shape.tokens * shape.hidden * 28) as f64;
+            entries.push(make_entry(
+                "OP-B4",
+                shape.name.clone(),
+                &shape.regime,
+                med_us,
+                host_gap,
+                bytes,
+                0.0,
+                beta_peak_gbs,
+                0.0,
+            ));
+        }
+    }
+
+    if !is_cpu && ops.contains(&OpId::OpB5) && backend.vt().sampling_top2.is_some() {
+        for shape in &spec.op_b5 {
+            let (med_us, host_gap) = time_sampling_shape(backend, shape, warmups, iters)?;
+            let bytes = (shape.batch * shape.vocab * 2) as f64;
+            entries.push(make_entry(
+                "OP-B5",
+                shape.name.clone(),
+                &shape.regime,
+                med_us,
+                host_gap,
+                bytes,
+                0.0,
+                beta_peak_gbs,
+                0.0,
+            ));
         }
     }
 

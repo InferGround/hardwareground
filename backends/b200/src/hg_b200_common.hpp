@@ -42,11 +42,13 @@ inline int32_t check_tensor_basic(const hg_tensor_t* t, const char* role, int32_
     return HG_OK;
 }
 
-/* DeepGEMM JIT initialization implemented in hg_b200_ops.cpp. */
+/* DeepGEMM JIT & cached device properties (hg_b200_ops.cpp). */
 int32_t b200_init_jit(const hg_backend_config_t* cfg);
 void b200_shutdown_jit();
+int32_t b200_cached_num_sms();
+size_t b200_cached_smem_per_sm();
 
-/* CUDA kernel launchers implemented in hg_b200_kernels.cu. */
+/* Core CUDA kernels (hg_b200_kernels.cu). */
 int32_t launch_hbm_read_bw_probe(int32_t device_id, size_t bytes, int32_t iters, double* out_gbs);
 
 int32_t launch_pack_sf_to_tma_i32(const void* src_sf, int32_t scale_dtype,
@@ -55,6 +57,72 @@ int32_t launch_pack_sf_to_tma_i32(const void* src_sf, int32_t scale_dtype,
                                   int32_t* dst_i32, int64_t ldm, void* stream);
 
 int32_t launch_rmsnorm_quant_cuda(const hg_rmsnorm_quant_args_t* args, void* stream);
+
+/* Group B CUDA kernels (hg_b200_kernels_b.cu). */
+int32_t launch_kv_norm_rope_write_cuda(const hg_kv_norm_rope_args_t* args, void* stream);
+
+int32_t launch_router_gemv_f32_cuda(const hg_tensor_t* x, const hg_tensor_t* weight,
+                                    float* logits_f32, void* stream);
+int32_t launch_router_softplus_topk_cuda(const float* logits_f32, const hg_moe_gate_args_t* args,
+                                         void* stream);
+
+int32_t launch_mhc_pre_mix_cuda(const hg_mhc_pre_args_t* args, void* stream);
+int32_t launch_mhc_post_mix_cuda(const hg_mhc_post_args_t* args, void* stream);
+
+size_t compute_sampling_top2_workspace(const hg_sampling_top2_args_t* args);
+int32_t launch_sampling_top2_cuda(const hg_sampling_top2_args_t* args,
+                                  void* workspace, size_t workspace_bytes, void* stream);
+size_t compute_sampling_sample_workspace(const hg_sampling_sample_args_t* args);
+int32_t launch_sampling_sample_cuda(const hg_sampling_sample_args_t* args,
+                                    void* workspace, size_t workspace_bytes, void* stream);
+
+/* Group A helper CUDA kernels (hg_b200_kernels_a.cu). */
+int32_t launch_moe_pad_expand_cuda(const hg_tensor_t* x, const hg_tensor_t* expert_offsets,
+                                   int64_t num_experts, int64_t mk_align, int64_t m_cap,
+                                   void* x_pad_bf16, int32_t* grouped_layout, int32_t* row_to_orig,
+                                   void* stream);
+int32_t launch_moe_swiglu_cuda(const void* gate_up_bf16, const int32_t* grouped_layout,
+                               int64_t m_cap, int64_t inter, bool interleaved,
+                               float swiglu_limit, void* act_bf16, void* stream);
+int32_t launch_moe_unpad_scatter_cuda(const void* out_pad_bf16, const int32_t* row_to_orig,
+                                      int64_t m_cap, int64_t total_tokens, int64_t hidden,
+                                      hg_tensor_t* out, void* stream);
+
+int32_t launch_mla_pre_q_norm_rope_cuda(const hg_mla_args_t* args, void* q_out_bf16,
+                                        int32_t* padded_indices, int64_t padded_topk,
+                                        void* stream);
+int32_t launch_mla_post_conj_rope_cuda(const hg_mla_args_t* args, void* stream);
+
+int32_t launch_indexer_scores_cuda(const hg_indexer_args_t* args,
+                                   uint16_t* scores_bf16, int64_t score_stride, void* stream);
+int32_t launch_candidate_chain_cuda(const hg_candidate_chain_args_t* args, void* stream);
+
+/* OP-A3 FlashMLA wrapper (hg_b200_mla.cu). */
+int32_t b200_mla_workspace_impl(const hg_mla_args_t* args, size_t* out_bytes);
+int32_t b200_mla_run_impl(const hg_mla_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+
+/* OP-A4 DeepSelect wrapper (hg_b200_indexer.cu). */
+int32_t b200_indexer_topk_workspace_impl(const hg_indexer_args_t* args, size_t* out_bytes);
+int32_t b200_indexer_topk_run_impl(const hg_indexer_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+int32_t b200_candidate_chain_workspace_impl(const hg_candidate_chain_args_t* args, size_t* out_bytes);
+int32_t b200_candidate_chain_run_impl(const hg_candidate_chain_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+
+/* OP-A5 NVLink P2P EP8 (hg_b200_ep.cu). */
+int32_t b200_ep_create(const hg_ep_config_t* cfg, hg_ep_handle_t* out_handle);
+int32_t b200_ep_destroy(hg_ep_handle_t handle);
+int32_t b200_ep_selftest(hg_ep_handle_t handle, int32_t round);
+int32_t b200_ep_dispatch_workspace(hg_ep_handle_t handle, const hg_tensor_t* x,
+                                   const hg_tensor_t* topk_idx, size_t* out_bytes);
+int32_t b200_ep_dispatch(hg_ep_handle_t handle, const hg_tensor_t* x, const hg_tensor_t* topk_idx,
+                         hg_tensor_t* out_recv_x, hg_tensor_t* out_recv_topk_idx,
+                         hg_tensor_t* out_expert_counts, hg_tensor_t* out_expert_offsets,
+                         void* workspace, size_t workspace_bytes, void* stream);
+int32_t b200_ep_combine_workspace(hg_ep_handle_t handle, const hg_tensor_t* expert_out,
+                                  const hg_tensor_t* topk_idx, size_t* out_bytes);
+int32_t b200_ep_combine(hg_ep_handle_t handle, const hg_tensor_t* expert_out,
+                        const hg_tensor_t* topk_idx, const hg_tensor_t* topk_weights,
+                        const hg_tensor_t* bias, hg_tensor_t* out_tokens,
+                        void* workspace, size_t workspace_bytes, void* stream);
 
 /* Runtime vtable functions implemented in hg_b200_rt.cu. */
 int32_t b200_query_caps(hg_caps_t* out);

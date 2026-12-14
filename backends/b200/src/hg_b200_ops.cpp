@@ -1,5 +1,6 @@
 #include "hg_b200_common.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
@@ -15,6 +16,8 @@
 #include <runtime/jit.hpp>
 #include <string>
 #include <sys/stat.h>
+#include <tuple>
+#include <unordered_map>
 #include <utils/compatibility.hpp>
 #include <utils/exception.hpp>
 #include <utils/layout.hpp>
@@ -37,6 +40,154 @@ namespace {
 
 std::mutex g_jit_mu;
 bool g_jit_ready = false;
+int32_t g_num_sms = 148;
+size_t g_smem_per_sm = 232448;
+int64_t g_moe_mk_align = 128;
+
+struct MGroupedKey {
+    int num_groups;
+    int m;
+    int n;
+    int k;
+    int cd_dtype;
+    bool operator==(const MGroupedKey& o) const {
+        return num_groups == o.num_groups && m == o.m && n == o.n && k == o.k && cd_dtype == o.cd_dtype;
+    }
+};
+
+struct MGroupedKeyHash {
+    size_t operator()(const MGroupedKey& key) const {
+        size_t h = static_cast<size_t>(key.num_groups);
+        h = (h * 1315423911u) ^ static_cast<size_t>(key.m);
+        h = (h * 1315423911u) ^ static_cast<size_t>(key.n);
+        h = (h * 1315423911u) ^ static_cast<size_t>(key.k);
+        h = (h * 1315423911u) ^ static_cast<size_t>(key.cd_dtype);
+        return h;
+    }
+};
+
+using DeepGemmKernelHandle = decltype(deep_gemm::jit->compile(std::string{}, std::string{}, {}));
+
+struct CachedMGroupedEntry {
+    deep_gemm::GemmConfig config;
+    deep_jit::cuda::LaunchOptions options;
+    DeepGemmKernelHandle kernel;
+};
+
+std::mutex g_mgrouped_cache_mu;
+std::unordered_map<MGroupedKey, CachedMGroupedEntry, MGroupedKeyHash> g_mgrouped_cache;
+
+void launch_m_grouped_bf16_cached(
+    const torch::Tensor& a,
+    const torch::Tensor& b,
+    const torch::Tensor& d,
+    void* grouped_layout,
+    int num_groups, int m, int n, int k) {
+    static const auto kIdentityEpilogue = std::make_shared<deep_gemm::IdentityEpilogue>();
+    const MGroupedKey key{num_groups, m, n, k, static_cast<int>(d.scalar_type())};
+
+    const CachedMGroupedEntry* entry = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_mgrouped_cache_mu);
+        auto it = g_mgrouped_cache.find(key);
+        if (it != g_mgrouped_cache.end()) {
+            entry = &it->second;
+        }
+    }
+
+    if (entry == nullptr) {
+        const auto desc = deep_gemm::GemmDesc {
+            .gemm_type = deep_gemm::GemmType::MGroupedContiguous,
+            .kernel_type = deep_gemm::KernelType::KernelNoSF,
+            .m = m, .n = n, .k = k, .num_groups = num_groups,
+            .a_dtype = a.scalar_type(), .b_dtype = b.scalar_type(),
+            .cd_dtype = d.scalar_type(),
+            .major_a = cute::UMMA::Major::K, .major_b = cute::UMMA::Major::K,
+            .with_accumulation = false,
+            .num_sms = deep_gemm::runtime->get_num_sms(),
+            .tc_util = deep_gemm::runtime->get_tc_util(),
+            .compiled_dims = "nk",
+            .ensure_zero_padding = false,
+            .expected_m = m,
+            .expected_n = n, .expected_k = k,
+            .expected_num_groups = 1
+        };
+        const auto config = deep_gemm::get_best_config<deep_gemm::SM100ArchSpec>(desc);
+        const auto code = std::format(R"(
+#include <deep_gemm/impls/sm100_bf16_gemm.cuh>
+
+using namespace deep_gemm;
+
+static void __instantiate_kernel() {{
+    auto ptr = reinterpret_cast<void*>(&sm100_bf16_gemm_impl<
+        {}, {},
+        {}, {}, {},
+        {}, {}, {},
+        {},
+        {}, {}, {},
+        {},
+        {}, {},
+        {}, {},
+        {},
+        {},
+        {}, {},
+        {}, {}, {},
+        {},
+        {}
+    >);
+}};
+)",
+            deep_gemm::to_string(desc.major_a), deep_gemm::to_string(desc.major_b),
+            deep_gemm::get_compiled_dim(desc.m, 'm', desc.compiled_dims),
+            deep_gemm::get_compiled_dim(desc.n, 'n', desc.compiled_dims),
+            deep_gemm::get_compiled_dim(desc.k, 'k', desc.compiled_dims),
+            config.layout.block_m, config.layout.block_n, config.layout.block_k,
+            desc.num_groups,
+            config.storage_config.swizzle_a_mode, config.storage_config.swizzle_b_mode, config.storage_config.swizzle_cd_mode,
+            config.pipeline_config.num_stages,
+            config.launch_config.num_non_epilogue_threads, config.launch_config.num_epilogue_threads,
+            config.layout.get_cluster_size(), config.layout.cluster_n > 1,
+            config.launch_config.num_sms,
+            deep_gemm::heuristics_runtime->get_mk_alignment_for_contiguous_layout(),
+            config.layout.swap_ab, desc.ensure_zero_padding,
+            deep_gemm::to_string(desc.gemm_type), desc.with_accumulation,
+            deep_gemm::to_string(desc.cd_dtype),
+            kIdentityEpilogue->get_epilogue_operator_type(),
+            desc.tc_util);
+
+        auto kernel = deep_gemm::jit->compile("sm100_bf16_m_grouped_gemm_contiguous", code,
+                                              kIdentityEpilogue->compiler_options());
+        deep_jit::cuda::LaunchOptions opts {
+            .num_smem_bytes = config.pipeline_config.smem_size,
+            .grid_dim = dim3(config.launch_config.num_sms, 1, 1),
+            .block_dim = dim3(config.launch_config.num_threads, 1, 1),
+            .cluster_dim = dim3(config.layout.get_cluster_size(), 1, 1),
+        };
+        std::lock_guard<std::mutex> lk(g_mgrouped_cache_mu);
+        auto [it, _] = g_mgrouped_cache.emplace(key, CachedMGroupedEntry{config, opts, kernel});
+        entry = &it->second;
+    }
+
+    const auto& cfg = entry->config;
+    const auto tensor_map_a = deep_gemm::make_tma_a_desc(
+        cute::UMMA::Major::K, a, m, k,
+        cfg.storage_config.load_block_m, cfg.layout.block_k,
+        static_cast<int>(a.stride(0)), 1, cfg.storage_config.swizzle_a_mode);
+    const auto tensor_map_b = deep_gemm::make_tma_b_desc(
+        cute::UMMA::Major::K, b, n, k,
+        cfg.storage_config.load_block_n, cfg.layout.block_k,
+        static_cast<int>(b.stride(1)), num_groups, cfg.storage_config.swizzle_b_mode);
+    const auto tensor_map_cd = deep_gemm::make_tma_cd_desc(
+        d, m, n,
+        cfg.storage_config.store_block_m, cfg.storage_config.store_block_n,
+        static_cast<int>(d.stride(0)), 1, cfg.storage_config.swizzle_cd_mode);
+
+    deep_gemm::jit->launch(
+        entry->kernel, entry->options,
+        grouped_layout, m, n, k,
+        kIdentityEpilogue->make_epilogue_operator_args(m, n),
+        tensor_map_a, tensor_map_b, tensor_map_cd);
+}
 
 bool is_dir(const std::string& p) {
     if (p.empty()) return false;
@@ -113,6 +264,79 @@ size_t compute_gemm_workspace(const hg_tensor_t* a, const hg_tensor_t* b) {
     return need;
 }
 
+int32_t validate_moe(const hg_tensor_t* x, const hg_tensor_t* w_gate_up,
+                     const hg_tensor_t* w_down, const hg_tensor_t* expert_offsets,
+                     const hg_tensor_t* out) {
+    int32_t rc = check_tensor_basic(x, "moe.x", 2);
+    if (rc != HG_OK) return rc;
+    rc = check_tensor_basic(w_gate_up, "moe.w_gate_up", 3);
+    if (rc != HG_OK) return rc;
+    rc = check_tensor_basic(w_down, "moe.w_down", 3);
+    if (rc != HG_OK) return rc;
+    rc = check_tensor_basic(expert_offsets, "moe.expert_offsets", 1);
+    if (rc != HG_OK) return rc;
+    rc = check_tensor_basic(out, "moe.out", 2);
+    if (rc != HG_OK) return rc;
+
+    if (x->dtype != HG_BF16 || w_gate_up->dtype != HG_BF16 || w_down->dtype != HG_BF16 ||
+        (out->dtype != HG_BF16 && out->dtype != HG_F32)) {
+        return failf(HG_ERR_UNSUPPORTED, "moe: b200 grouped GEMM expects BF16 inputs/weights and BF16/F32 output");
+    }
+    if (expert_offsets->dtype != HG_I32) {
+        return failf(HG_ERR_UNSUPPORTED, "moe: expert_offsets must be I32");
+    }
+    const int64_t total_tokens = x->shape[0];
+    const int64_t hidden = x->shape[1];
+    const int64_t num_experts = w_gate_up->shape[0];
+    const int64_t inter2 = w_gate_up->shape[1];
+    if (inter2 % 2 != 0) {
+        return failf(HG_ERR_SHAPE, "moe: w_gate_up shape[1]=%lld must be even", static_cast<long long>(inter2));
+    }
+    const int64_t inter = inter2 / 2;
+    if (w_gate_up->shape[2] != hidden ||
+        w_down->shape[0] != num_experts || w_down->shape[1] != hidden || w_down->shape[2] != inter ||
+        expert_offsets->shape[0] != num_experts + 1 ||
+        out->shape[0] != total_tokens || out->shape[1] != hidden) {
+        return failf(HG_ERR_SHAPE, "moe: dimension mismatch across operands");
+    }
+    if (w_gate_up->stride[2] != 1 || w_down->stride[2] != 1) {
+        return failf(HG_ERR_SHAPE, "moe: weights must have contiguous inner dimension");
+    }
+    return HG_OK;
+}
+
+size_t compute_moe_workspace(const hg_tensor_t* x, const hg_tensor_t* w_gate_up,
+                             int64_t* out_m_cap) {
+    const int64_t total_tokens = x->shape[0];
+    const int64_t hidden = x->shape[1];
+    const int64_t num_experts = w_gate_up->shape[0];
+    const int64_t inter2 = w_gate_up->shape[1];
+    const int64_t inter = inter2 / 2;
+    const int64_t m_cap = align_up_i64(total_tokens + num_experts * g_moe_mk_align, g_moe_mk_align);
+    if (out_m_cap) *out_m_cap = m_cap;
+
+    size_t total = 0;
+    /* x_pad: [m_cap, hidden] BF16 */
+    total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
+    total += static_cast<size_t>(m_cap) * static_cast<size_t>(hidden) * sizeof(uint16_t);
+    /* gate_up: [m_cap, 2 * inter] BF16 */
+    total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
+    total += static_cast<size_t>(m_cap) * static_cast<size_t>(inter2) * sizeof(uint16_t);
+    /* act: [m_cap, inter] BF16 */
+    total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
+    total += static_cast<size_t>(m_cap) * static_cast<size_t>(inter) * sizeof(uint16_t);
+    /* out_pad: [m_cap, hidden] BF16 */
+    total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
+    total += static_cast<size_t>(m_cap) * static_cast<size_t>(hidden) * sizeof(uint16_t);
+    /* grouped_layout: [m_cap] I32 */
+    total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
+    total += static_cast<size_t>(m_cap) * sizeof(int32_t);
+    /* row_to_orig: [m_cap] I32 */
+    total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
+    total += static_cast<size_t>(m_cap) * sizeof(int32_t);
+    return total;
+}
+
 int32_t validate_rmsnorm_quant(const hg_rmsnorm_quant_args_t* args) {
     if (!args) return failf(HG_ERR_INVALID, "rmsnorm_quant: args is null");
     int32_t rc = check_tensor_basic(args->x, "rmsnorm_quant.x", 2);
@@ -166,12 +390,59 @@ int32_t validate_rmsnorm_quant(const hg_rmsnorm_quant_args_t* args) {
     return HG_OK;
 }
 
+int32_t validate_moe_router(const hg_moe_gate_args_t* args) {
+    if (!args) return failf(HG_ERR_INVALID, "moe_router_gate: args is null");
+    int32_t rc = check_tensor_basic(args->x, "moe_router_gate.x", 2);
+    if (rc != HG_OK) return rc;
+    rc = check_tensor_basic(args->weight, "moe_router_gate.weight", 2);
+    if (rc != HG_OK) return rc;
+    rc = check_tensor_basic(args->topk_idx, "moe_router_gate.topk_idx", 2);
+    if (rc != HG_OK) return rc;
+    rc = check_tensor_basic(args->topk_weights, "moe_router_gate.topk_weights", 2);
+    if (rc != HG_OK) return rc;
+
+    if (args->x->dtype != HG_BF16 || args->weight->dtype != HG_BF16) {
+        return failf(HG_ERR_UNSUPPORTED, "moe_router_gate: x and weight must be BF16");
+    }
+    if (args->topk_idx->dtype != HG_I32 || args->topk_weights->dtype != HG_F32) {
+        return failf(HG_ERR_UNSUPPORTED, "moe_router_gate: topk_idx must be I32 and topk_weights must be F32");
+    }
+    if (args->x->shape[1] != args->weight->shape[1] ||
+        args->topk_idx->shape[0] != args->x->shape[0] ||
+        args->topk_weights->shape[0] != args->x->shape[0] ||
+        args->topk_idx->shape[1] != args->num_topk ||
+        args->topk_weights->shape[1] != args->num_topk) {
+        return failf(HG_ERR_SHAPE, "moe_router_gate: shape mismatch");
+    }
+    if (args->num_topk <= 0 || args->num_topk > 16) {
+        return failf(HG_ERR_UNSUPPORTED, "moe_router_gate: num_topk=%d out of [1, 16]", args->num_topk);
+    }
+    return HG_OK;
+}
+
 }  // namespace
+
+int32_t b200_cached_num_sms() {
+    return g_num_sms;
+}
+
+size_t b200_cached_smem_per_sm() {
+    return g_smem_per_sm;
+}
 
 int32_t b200_init_jit(const hg_backend_config_t* cfg) {
     std::lock_guard<std::mutex> lk(g_jit_mu);
     if (g_jit_ready) {
         return HG_OK;
+    }
+
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            if (prop.multiProcessorCount > 0) g_num_sms = prop.multiProcessorCount;
+            if (prop.sharedMemPerBlockOptin > 0) g_smem_per_sm = prop.sharedMemPerBlockOptin;
+        }
     }
 
     std::string dg_root = pick_env(nullptr,
@@ -234,6 +505,7 @@ int32_t b200_init_jit(const hg_backend_config_t* cfg) {
         (void)det;
         const int align_mk = deep_gemm::HeuristicsRuntime::get_theoretical_mk_alignment_for_contiguous_layout(std::nullopt);
         deep_gemm::heuristics_runtime->set_mk_alignment_for_contiguous_layout(align_mk);
+        g_moe_mk_align = std::max<int64_t>(128, align_mk);
         deep_gemm::jit->default_launch_options.enable_pdl = true;
 
         g_jit_ready = true;
@@ -246,6 +518,10 @@ int32_t b200_init_jit(const hg_backend_config_t* cfg) {
 void b200_shutdown_jit() {
     /* Library is linked with -Wl,-z,nodelete so DeepGEMM JIT cache remains intact across reloads. */
 }
+
+/* ========================================================================= *
+ * Weight Repack & OP-A1: Dense Quantized GEMM
+ * ========================================================================= */
 
 static int32_t b200_weight_repack_query(const hg_tensor_t* src_w, int32_t op_kind,
                                         size_t* out_data_bytes, size_t* out_scale_bytes,
@@ -424,6 +700,124 @@ static int32_t b200_gemm_nt(const hg_tensor_t* a, const hg_tensor_t* b, hg_tenso
     return HG_OK;
 }
 
+/* ========================================================================= *
+ * OP-A2: MoE Grouped GEMM (Pure DeepGEMM SM100 M-Grouped Contiguous BF16)
+ * ========================================================================= */
+
+static int32_t b200_moe_grouped_gemm_workspace(const hg_tensor_t* x, const hg_tensor_t* w_gate_up,
+                                               const hg_tensor_t* w_down, const hg_tensor_t* expert_offsets,
+                                               const hg_tensor_t* out, size_t* out_bytes) {
+    if (!out_bytes) return failf(HG_ERR_INVALID, "moe_grouped_gemm_workspace: out_bytes is null");
+    int32_t rc = validate_moe(x, w_gate_up, w_down, expert_offsets, out);
+    if (rc != HG_OK) return rc;
+    *out_bytes = compute_moe_workspace(x, w_gate_up, nullptr);
+    return HG_OK;
+}
+
+static int32_t b200_moe_grouped_gemm(const hg_tensor_t* x, const hg_tensor_t* w_gate_up,
+                                     const hg_tensor_t* w_down, const hg_tensor_t* expert_offsets,
+                                     hg_tensor_t* out, float swiglu_limit,
+                                     void* workspace, size_t workspace_bytes, void* stream) {
+    int32_t rc = validate_moe(x, w_gate_up, w_down, expert_offsets, out);
+    if (rc != HG_OK) return rc;
+
+    int64_t m_cap = 0;
+    const size_t needed = compute_moe_workspace(x, w_gate_up, &m_cap);
+    if (workspace_bytes < needed || workspace == nullptr) {
+        return failf(HG_ERR_WORKSPACE, "moe_grouped_gemm: insufficient workspace (%zu < %zu)",
+                     workspace_bytes, needed);
+    }
+    if (!g_jit_ready) {
+        rc = b200_init_jit(nullptr);
+        if (rc != HG_OK) return rc;
+    }
+
+    const int64_t total_tokens = x->shape[0];
+    const int64_t hidden = x->shape[1];
+    const int64_t num_experts = w_gate_up->shape[0];
+    const int64_t inter2 = w_gate_up->shape[1];
+    const int64_t inter = inter2 / 2;
+
+    auto* base = static_cast<uint8_t*>(workspace);
+    size_t off = 0;
+
+    off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
+    void* x_pad_bf16 = base + off;
+    off += static_cast<size_t>(m_cap) * static_cast<size_t>(hidden) * sizeof(uint16_t);
+
+    off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
+    void* gate_up_bf16 = base + off;
+    off += static_cast<size_t>(m_cap) * static_cast<size_t>(inter2) * sizeof(uint16_t);
+
+    off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
+    void* act_bf16 = base + off;
+    off += static_cast<size_t>(m_cap) * static_cast<size_t>(inter) * sizeof(uint16_t);
+
+    off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
+    void* out_pad_bf16 = base + off;
+    off += static_cast<size_t>(m_cap) * static_cast<size_t>(hidden) * sizeof(uint16_t);
+
+    off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
+    auto* grouped_layout = reinterpret_cast<int32_t*>(base + off);
+    off += static_cast<size_t>(m_cap) * sizeof(int32_t);
+
+    off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
+    auto* row_to_orig = reinterpret_cast<int32_t*>(base + off);
+
+    /* 1. Expand tokens into mk_align-row aligned expert blocks on GPU (zero D2H sync). */
+    rc = launch_moe_pad_expand_cuda(x, expert_offsets, num_experts, g_moe_mk_align, m_cap,
+                                    x_pad_bf16, grouped_layout, row_to_orig, stream);
+    if (rc != HG_OK) return rc;
+
+    const int dev = c10::cuda::current_device();
+    c10::cuda::CUDAStreamGuard guard(
+        at::cuda::getStreamFromExternal(static_cast<cudaStream_t>(stream), dev));
+    const torch::Device cdev(torch::kCUDA, static_cast<int16_t>(dev));
+
+    try {
+        auto opts_bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(cdev);
+
+        torch::Tensor t_x_pad = torch::from_blob(x_pad_bf16, {m_cap, hidden}, {hidden, 1}, opts_bf16);
+        torch::Tensor t_w1 = torch::from_blob(
+            w_gate_up->data, {num_experts, inter2, hidden},
+            {w_gate_up->stride[0], w_gate_up->stride[1], w_gate_up->stride[2]}, opts_bf16);
+        torch::Tensor t_gu = torch::from_blob(gate_up_bf16, {m_cap, inter2}, {inter2, 1}, opts_bf16);
+
+        /* 2. Gate/Up grouped GEMM via cached DeepGEMM SM100 handle. */
+        launch_m_grouped_bf16_cached(
+            t_x_pad, t_w1, t_gu, grouped_layout,
+            static_cast<int>(num_experts), static_cast<int>(m_cap),
+            static_cast<int>(inter2), static_cast<int>(hidden));
+
+        /* 3. Fused SwiGLU activation. */
+        const bool interleaved = (w_gate_up->layout_tag == HG_LAYOUT_MOE_INTERLEAVED);
+        rc = launch_moe_swiglu_cuda(gate_up_bf16, grouped_layout, m_cap, inter,
+                                    interleaved, swiglu_limit, act_bf16, stream);
+        if (rc != HG_OK) return rc;
+
+        /* 4. Down grouped GEMM via cached DeepGEMM SM100 handle. */
+        torch::Tensor t_act = torch::from_blob(act_bf16, {m_cap, inter}, {inter, 1}, opts_bf16);
+        torch::Tensor t_w2 = torch::from_blob(
+            w_down->data, {num_experts, hidden, inter},
+            {w_down->stride[0], w_down->stride[1], w_down->stride[2]}, opts_bf16);
+        torch::Tensor t_out_pad = torch::from_blob(out_pad_bf16, {m_cap, hidden}, {hidden, 1}, opts_bf16);
+
+        launch_m_grouped_bf16_cached(
+            t_act, t_w2, t_out_pad, grouped_layout,
+            static_cast<int>(num_experts), static_cast<int>(m_cap),
+            static_cast<int>(hidden), static_cast<int>(inter));
+    } catch (const std::exception& e) {
+        return failf(HG_ERR_BACKEND, "moe_grouped_gemm DeepGEMM SM100 error: %s", e.what());
+    }
+
+    /* 5. Compact padded expert rows back into [total_tokens, hidden]. */
+    return launch_moe_unpad_scatter_cuda(out_pad_bf16, row_to_orig, m_cap, total_tokens, hidden, out, stream);
+}
+
+/* ========================================================================= *
+ * OP-B1: RMSNorm + Dynamic Block Quantization
+ * ========================================================================= */
+
 static int32_t b200_rmsnorm_quant_workspace(const hg_rmsnorm_quant_args_t* args, size_t* out_bytes) {
     if (!out_bytes) return failf(HG_ERR_INVALID, "rmsnorm_quant_workspace: out_bytes is null");
     int32_t rc = validate_rmsnorm_quant(args);
@@ -440,6 +834,145 @@ static int32_t b200_rmsnorm_quant(const hg_rmsnorm_quant_args_t* args,
     if (rc != HG_OK) return rc;
     return launch_rmsnorm_quant_cuda(args, stream);
 }
+
+/* ========================================================================= *
+ * OP-B2: KV Norm + YaRN RoPE + Paged KV Write
+ * ========================================================================= */
+
+static int32_t b200_kv_norm_rope_write_workspace(const hg_kv_norm_rope_args_t* args, size_t* out_bytes) {
+    if (!args || !out_bytes) return failf(HG_ERR_INVALID, "kv_norm_rope_write_workspace: null pointer");
+    *out_bytes = 0;
+    return HG_OK;
+}
+
+static int32_t b200_kv_norm_rope_write(const hg_kv_norm_rope_args_t* args,
+                                       void* workspace, size_t workspace_bytes, void* stream) {
+    (void)workspace;
+    (void)workspace_bytes;
+    return launch_kv_norm_rope_write_cuda(args, stream);
+}
+
+/* ========================================================================= *
+ * OP-B3: MoE Router Gate
+ * ========================================================================= */
+
+static int32_t b200_moe_router_gate_workspace(const hg_moe_gate_args_t* args, size_t* out_bytes) {
+    if (!out_bytes) return failf(HG_ERR_INVALID, "moe_router_gate_workspace: out_bytes is null");
+    int32_t rc = validate_moe_router(args);
+    if (rc != HG_OK) return rc;
+    const int64_t t = args->x->shape[0];
+    const int64_t e = args->weight->shape[0];
+    *out_bytes = static_cast<size_t>(align_up_i64(t * e * static_cast<int64_t>(sizeof(float)), 256));
+    return HG_OK;
+}
+
+static int32_t b200_moe_router_gate(const hg_moe_gate_args_t* args,
+                                    void* workspace, size_t workspace_bytes, void* stream) {
+    int32_t rc = validate_moe_router(args);
+    if (rc != HG_OK) return rc;
+
+    const int64_t t = args->x->shape[0];
+    const int64_t h = args->x->shape[1];
+    const int64_t e = args->weight->shape[0];
+    const size_t needed = static_cast<size_t>(t * e) * sizeof(float);
+    if (!workspace || workspace_bytes < needed) {
+        return failf(HG_ERR_WORKSPACE, "moe_router_gate: insufficient workspace (%zu < %zu)",
+                     workspace_bytes, needed);
+    }
+
+    auto* logits_f32 = static_cast<float*>(workspace);
+    if (t <= 64) {
+        rc = launch_router_gemv_f32_cuda(args->x, args->weight, logits_f32, stream);
+        if (rc != HG_OK) return rc;
+    } else {
+        if (!g_jit_ready) {
+            rc = b200_init_jit(nullptr);
+            if (rc != HG_OK) return rc;
+        }
+        const int dev = c10::cuda::current_device();
+        c10::cuda::CUDAStreamGuard guard(
+            at::cuda::getStreamFromExternal(static_cast<cudaStream_t>(stream), dev));
+        const torch::Device cdev(torch::kCUDA, static_cast<int16_t>(dev));
+        try {
+            static const auto kIdentityEpilogue = std::make_shared<deep_gemm::IdentityEpilogue>();
+            auto opts_bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(cdev);
+            auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat).device(cdev);
+            torch::Tensor ta = torch::from_blob(
+                args->x->data, {t, h}, {args->x->stride[0], args->x->stride[1]}, opts_bf16);
+            torch::Tensor tb = torch::from_blob(
+                args->weight->data, {e, h}, {args->weight->stride[0], args->weight->stride[1]}, opts_bf16);
+            torch::Tensor td = torch::from_blob(logits_f32, {t, e}, {e, 1}, opts_f32);
+            deep_gemm::sm100_bf16_gemm(
+                ta, tb, std::nullopt, td,
+                static_cast<int>(t), static_cast<int>(e), static_cast<int>(h),
+                cute::UMMA::Major::K, cute::UMMA::Major::K, "nk", kIdentityEpilogue);
+        } catch (const std::exception& ex) {
+            return failf(HG_ERR_BACKEND, "moe_router_gate DeepGEMM error: %s", ex.what());
+        }
+    }
+
+    return launch_router_softplus_topk_cuda(logits_f32, args, stream);
+}
+
+/* ========================================================================= *
+ * OP-B4: mHC Mixing & Sinkhorn-20
+ * ========================================================================= */
+
+static int32_t b200_mhc_pre_mix_workspace(const hg_mhc_pre_args_t* args, size_t* out_bytes) {
+    if (!args || !out_bytes) return failf(HG_ERR_INVALID, "mhc_pre_mix_workspace: null pointer");
+    *out_bytes = 0;
+    return HG_OK;
+}
+
+static int32_t b200_mhc_pre_mix(const hg_mhc_pre_args_t* args,
+                                void* workspace, size_t workspace_bytes, void* stream) {
+    (void)workspace;
+    (void)workspace_bytes;
+    return launch_mhc_pre_mix_cuda(args, stream);
+}
+
+static int32_t b200_mhc_post_mix_workspace(const hg_mhc_post_args_t* args, size_t* out_bytes) {
+    if (!args || !out_bytes) return failf(HG_ERR_INVALID, "mhc_post_mix_workspace: null pointer");
+    *out_bytes = 0;
+    return HG_OK;
+}
+
+static int32_t b200_mhc_post_mix(const hg_mhc_post_args_t* args,
+                                 void* workspace, size_t workspace_bytes, void* stream) {
+    (void)workspace;
+    (void)workspace_bytes;
+    return launch_mhc_post_mix_cuda(args, stream);
+}
+
+/* ========================================================================= *
+ * OP-B5: Device Sampling & Greedy Top-2
+ * ========================================================================= */
+
+static int32_t b200_sampling_top2_workspace(const hg_sampling_top2_args_t* args, size_t* out_bytes) {
+    if (!args || !out_bytes) return failf(HG_ERR_INVALID, "sampling_top2_workspace: null pointer");
+    *out_bytes = compute_sampling_top2_workspace(args);
+    return HG_OK;
+}
+
+static int32_t b200_sampling_top2(const hg_sampling_top2_args_t* args,
+                                  void* workspace, size_t workspace_bytes, void* stream) {
+    return launch_sampling_top2_cuda(args, workspace, workspace_bytes, stream);
+}
+
+static int32_t b200_sampling_sample_workspace(const hg_sampling_sample_args_t* args, size_t* out_bytes) {
+    if (!args || !out_bytes) return failf(HG_ERR_INVALID, "sampling_sample_workspace: null pointer");
+    *out_bytes = compute_sampling_sample_workspace(args);
+    return HG_OK;
+}
+
+static int32_t b200_sampling_sample(const hg_sampling_sample_args_t* args,
+                                    void* workspace, size_t workspace_bytes, void* stream) {
+    return launch_sampling_sample_cuda(args, workspace, workspace_bytes, stream);
+}
+
+/* ========================================================================= *
+ * Unified Vtable (All 5 Phase 0 Primitives + All 10 Phase 1 Operators)
+ * ========================================================================= */
 
 static const hg_vtable_t kB200Vtable = {
     .abi_version = HG_ABI_VERSION,
@@ -482,39 +1015,45 @@ static const hg_vtable_t kB200Vtable = {
     .gemm_nt_workspace = b200_gemm_nt_workspace,
     .gemm_nt = b200_gemm_nt,
 
-    .moe_grouped_gemm_workspace = nullptr,
-    .moe_grouped_gemm = nullptr,
-    .mla_prefill_workspace = nullptr,
-    .mla_prefill = nullptr,
-    .mla_decode_workspace = nullptr,
-    .mla_decode = nullptr,
-    .indexer_topk_workspace = nullptr,
-    .indexer_topk = nullptr,
-    .candidate_chain_workspace = nullptr,
-    .candidate_chain = nullptr,
-    .ep_create = nullptr,
-    .ep_destroy = nullptr,
-    .ep_selftest = nullptr,
-    .ep_dispatch_workspace = nullptr,
-    .ep_dispatch = nullptr,
-    .ep_combine_workspace = nullptr,
-    .ep_combine = nullptr,
+    .moe_grouped_gemm_workspace = b200_moe_grouped_gemm_workspace,
+    .moe_grouped_gemm = b200_moe_grouped_gemm,
+
+    .mla_prefill_workspace = b200_mla_workspace_impl,
+    .mla_prefill = b200_mla_run_impl,
+    .mla_decode_workspace = b200_mla_workspace_impl,
+    .mla_decode = b200_mla_run_impl,
+
+    .indexer_topk_workspace = b200_indexer_topk_workspace_impl,
+    .indexer_topk = b200_indexer_topk_run_impl,
+    .candidate_chain_workspace = b200_candidate_chain_workspace_impl,
+    .candidate_chain = b200_candidate_chain_run_impl,
+
+    .ep_create = b200_ep_create,
+    .ep_destroy = b200_ep_destroy,
+    .ep_selftest = b200_ep_selftest,
+    .ep_dispatch_workspace = b200_ep_dispatch_workspace,
+    .ep_dispatch = b200_ep_dispatch,
+    .ep_combine_workspace = b200_ep_combine_workspace,
+    .ep_combine = b200_ep_combine,
 
     .rmsnorm_quant_workspace = b200_rmsnorm_quant_workspace,
     .rmsnorm_quant = b200_rmsnorm_quant,
 
-    .kv_norm_rope_write_workspace = nullptr,
-    .kv_norm_rope_write = nullptr,
-    .moe_router_gate_workspace = nullptr,
-    .moe_router_gate = nullptr,
-    .mhc_pre_mix_workspace = nullptr,
-    .mhc_pre_mix = nullptr,
-    .mhc_post_mix_workspace = nullptr,
-    .mhc_post_mix = nullptr,
-    .sampling_top2_workspace = nullptr,
-    .sampling_top2 = nullptr,
-    .sampling_sample_workspace = nullptr,
-    .sampling_sample = nullptr,
+    .kv_norm_rope_write_workspace = b200_kv_norm_rope_write_workspace,
+    .kv_norm_rope_write = b200_kv_norm_rope_write,
+
+    .moe_router_gate_workspace = b200_moe_router_gate_workspace,
+    .moe_router_gate = b200_moe_router_gate,
+
+    .mhc_pre_mix_workspace = b200_mhc_pre_mix_workspace,
+    .mhc_pre_mix = b200_mhc_pre_mix,
+    .mhc_post_mix_workspace = b200_mhc_post_mix_workspace,
+    .mhc_post_mix = b200_mhc_post_mix,
+
+    .sampling_top2_workspace = b200_sampling_top2_workspace,
+    .sampling_top2 = b200_sampling_top2,
+    .sampling_sample_workspace = b200_sampling_sample_workspace,
+    .sampling_sample = b200_sampling_sample,
 };
 
 }  // namespace hg_b200

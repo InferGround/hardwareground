@@ -92,7 +92,7 @@ pub fn run_ep_worker(
     rank: i32,
     ranks: i32,
 ) -> Result<()> {
-    let backend = LoadedBackend::load(backend_path, 0, true, None)?;
+    let backend = LoadedBackend::load(backend_path, rank, true, None)?;
     let _ = run_ep_single_rank_on_backend(
         &backend,
         tag,

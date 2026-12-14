@@ -1,15 +1,21 @@
 //! Gate 2: System compliance checks (zero hot-path malloc, async launch < 20us,
-//! Graph Capture & 100x Replay, 8-process EP8 concurrency, and ldd dependency gate).
+//! Graph Capture & 100x Replay, 8-process EP8 concurrency, and ldd dependency gate)
+//! across all Phase 1 operator groups (`OP-A1..A5`, `OP-B1..B5`).
 
 use anyhow::{bail, Context, Result};
 use hg_abi_sys::*;
 use serde::Serialize;
 use std::path::Path;
 use std::process::Command;
+use std::ptr;
 use std::time::Instant;
 
-use crate::math::sha256_bytes;
-use crate::ops_data::{maybe_repack_weight, GemmNtFixture, OpId, RmsNormFixture};
+use crate::math::{
+    f32_slice_to_bytes, i32_slice_to_bytes, sha256_bytes, u16_slice_to_bytes, Rng,
+};
+use crate::ops_data::{
+    make_moe_fixture, maybe_repack_weight, vec_to_bf16_bytes, GemmNtFixture, OpId, RmsNormFixture,
+};
 use crate::spec::SpecConfig;
 
 #[derive(Debug, Clone, Serialize)]
@@ -20,6 +26,80 @@ pub struct Gate2Entry {
     pub host_launch_us: Option<f64>,
     pub graph_match: Option<bool>,
     pub detail: String,
+}
+
+fn skipped_entry(label: &str, reason: &str) -> Gate2Entry {
+    Gate2Entry {
+        check: label.into(),
+        status: "SKIPPED".into(),
+        mem_delta_bytes: None,
+        host_launch_us: None,
+        graph_match: None,
+        detail: reason.into(),
+    }
+}
+
+fn run_sys_compliance_harness<F>(
+    backend: &LoadedBackend,
+    spec: &SpecConfig,
+    label: &str,
+    stream: &Stream<'_>,
+    out_buf: &DeviceBuffer<'_>,
+    out_bytes_len: usize,
+    mut launch: F,
+) -> Result<Gate2Entry>
+where
+    F: FnMut() -> Result<()>,
+{
+    // Warmup before memory-delta & async latency measurement.
+    launch()?;
+    stream.sync()?;
+
+    let mut eager_bytes = vec![0u8; out_bytes_len];
+    backend.memcpy_d2h_sync(&mut eager_bytes, out_buf, stream)?;
+    let eager_hash = sha256_bytes(&eager_bytes);
+
+    let (free_before, _) = backend.mem_info()?;
+    let n_async = if backend.caps.is_reference_cpu != 0 { 5 } else { 100 };
+    let t0 = Instant::now();
+    for _ in 0..n_async {
+        launch()?;
+    }
+    let host_elapsed_us = (t0.elapsed().as_secs_f64() * 1e6) / (n_async as f64);
+    stream.sync()?;
+    let (free_after, _) = backend.mem_info()?;
+    let mem_delta = (free_before as i64) - (free_after as i64);
+
+    let mut graph_match = None;
+    if backend.caps.supports_graph != 0 {
+        let gexec = GraphExec::capture_one(stream, || launch())?;
+        backend.zero_device_buf(out_buf, stream)?;
+        for _ in 0..spec.gates.system.graph_replays {
+            gexec.launch(stream)?;
+        }
+        stream.sync()?;
+        let mut graph_bytes = vec![0u8; out_bytes_len];
+        backend.memcpy_d2h_sync(&mut graph_bytes, out_buf, stream)?;
+        graph_match = Some(sha256_bytes(&graph_bytes) == eager_hash);
+    }
+
+    let async_ok = backend.caps.is_reference_cpu != 0
+        || host_elapsed_us < spec.gates.system.max_host_launch_us;
+    let mem_ok = mem_delta == 0;
+    let g_ok = graph_match.unwrap_or(true);
+    let ok = async_ok && mem_ok && g_ok;
+
+    Ok(Gate2Entry {
+        check: label.into(),
+        status: if ok { "PASS" } else { "FAIL" }.into(),
+        mem_delta_bytes: Some(mem_delta),
+        host_launch_us: Some(host_elapsed_us),
+        graph_match,
+        detail: format!(
+            "mem_delta={}B host_launch={:.2}us graph_match={:?}",
+            mem_delta, host_elapsed_us, graph_match
+        ),
+    })
 }
 
 pub fn check_ldd(backend_path: &Path, strict_b200: bool) -> Result<Gate2Entry> {
@@ -85,7 +165,12 @@ pub fn check_ldd(backend_path: &Path, strict_b200: bool) -> Result<Gate2Entry> {
         }
     }
     Ok(Gate2Entry {
-        check: if strict_b200 { "ldd_b200_pure_source" } else { "ldd_dependencies" }.into(),
+        check: if strict_b200 {
+            "ldd_b200_pure_source"
+        } else {
+            "ldd_dependencies"
+        }
+        .into(),
         status: "PASS".into(),
         mem_delta_bytes: None,
         host_launch_us: None,
@@ -101,24 +186,10 @@ fn check_gemm_system_compliance(
 ) -> Result<Gate2Entry> {
     let label = if is_fp8 { "OP-A1_fp8_sys" } else { "OP-A1_bf16_sys" };
     let Some(ws_fn) = backend.vt().gemm_nt_workspace else {
-        return Ok(Gate2Entry {
-            check: label.into(),
-            status: "SKIPPED".into(),
-            mem_delta_bytes: None,
-            host_launch_us: None,
-            graph_match: None,
-            detail: "gemm_nt_workspace is NULL".into(),
-        });
+        return Ok(skipped_entry(label, "gemm_nt_workspace is NULL"));
     };
     let Some(run_fn) = backend.vt().gemm_nt else {
-        return Ok(Gate2Entry {
-            check: label.into(),
-            status: "SKIPPED".into(),
-            mem_delta_bytes: None,
-            host_launch_us: None,
-            graph_match: None,
-            detail: "gemm_nt is NULL".into(),
-        });
+        return Ok(skipped_entry(label, "gemm_nt is NULL"));
     };
 
     let (m, n, k) = (32i64, 1280i64, 5120i64);
@@ -174,86 +245,253 @@ fn check_gemm_system_compliance(
     backend.check(unsafe { ws_fn(&ta, b_arg, &td, &mut ws_bytes) }, "gemm_nt_workspace")?;
     let ws = backend.malloc(ws_bytes)?;
 
-    // Warmup before memory-delta & async latency measurement
-    backend.check(unsafe { run_fn(&ta, b_arg, &mut td, ws.ptr, ws.bytes, stream.ptr) }, "gemm_nt warmup")?;
-    stream.sync()?;
-
-    let mut eager_bytes = vec![0u8; (m * n * 2) as usize];
-    backend.memcpy_d2h_sync(&mut eager_bytes, &d_buf, &stream)?;
-    let eager_hash = sha256_bytes(&eager_bytes);
-
-    let (free_before, _) = backend.mem_info()?;
-    let n_async = if backend.caps.is_reference_cpu != 0 { 5 } else { 100 };
-    let t0 = Instant::now();
-    for _ in 0..n_async {
-        backend.check(unsafe { run_fn(&ta, b_arg, &mut td, ws.ptr, ws.bytes, stream.ptr) }, "gemm_nt async")?;
-    }
-    let host_elapsed_us = (t0.elapsed().as_secs_f64() * 1e6) / (n_async as f64);
-    stream.sync()?;
-    let (free_after, _) = backend.mem_info()?;
-    let mem_delta = (free_before as i64) - (free_after as i64);
-
-    let mut graph_match = None;
-    if backend.caps.supports_graph != 0 {
-        let gexec = GraphExec::capture_one(&stream, || {
-            backend.check(unsafe { run_fn(&ta, b_arg, &mut td, ws.ptr, ws.bytes, stream.ptr) }, "gemm_nt graph")
-        })?;
-        backend.zero_device_buf(&d_buf, &stream)?;
-        for _ in 0..spec.gates.system.graph_replays {
-            gexec.launch(&stream)?;
-        }
-        stream.sync()?;
-        let mut graph_bytes = vec![0u8; (m * n * 2) as usize];
-        backend.memcpy_d2h_sync(&mut graph_bytes, &d_buf, &stream)?;
-        graph_match = Some(sha256_bytes(&graph_bytes) == eager_hash);
-    }
-
-    let async_ok = backend.caps.is_reference_cpu != 0
-        || host_elapsed_us < spec.gates.system.max_host_launch_us;
-    let mem_ok = mem_delta == 0;
-    let g_ok = graph_match.unwrap_or(true);
-    let ok = async_ok && mem_ok && g_ok;
-
-    Ok(Gate2Entry {
-        check: label.into(),
-        status: if ok { "PASS" } else { "FAIL" }.into(),
-        mem_delta_bytes: Some(mem_delta),
-        host_launch_us: Some(host_elapsed_us),
-        graph_match,
-        detail: format!(
-            "mem_delta={}B host_launch={:.2}us graph_match={:?}",
-            mem_delta, host_elapsed_us, graph_match
-        ),
+    run_sys_compliance_harness(backend, spec, label, &stream, &d_buf, (m * n * 2) as usize, || {
+        backend.check(
+            unsafe { run_fn(&ta, b_arg, &mut td, ws.ptr, ws.bytes, stream.ptr) },
+            "gemm_nt",
+        )
     })
 }
 
+fn check_moe_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -> Result<Gate2Entry> {
+    let label = "OP-A2_sys";
+    let Some(ws_fn) = backend.vt().moe_grouped_gemm_workspace else {
+        return Ok(skipped_entry(label, "moe_grouped_gemm_workspace is NULL"));
+    };
+    let Some(run_fn) = backend.vt().moe_grouped_gemm else {
+        return Ok(skipped_entry(label, "moe_grouped_gemm is NULL"));
+    };
+
+    let (ne, tok, h, inter) = if backend.caps.is_reference_cpu != 0 {
+        (4i64, 8i64, 64i64, 32i64)
+    } else {
+        (48i64, 48i64, 5120i64, 2304i64)
+    };
+    let (x_u16, w1_u16, w2_u16, offs_i32) = make_moe_fixture(ne, tok, h, inter, 2026);
+    let xb = u16_slice_to_bytes(&x_u16);
+    let w1b = u16_slice_to_bytes(&w1_u16);
+    let w2b = u16_slice_to_bytes(&w2_u16);
+    let offb = i32_slice_to_bytes(&offs_i32);
+    let stream = backend.stream_create()?;
+    let x_buf = backend.malloc(xb.len())?;
+    let w1_buf = backend.malloc(w1b.len())?;
+    let w2_buf = backend.malloc(w2b.len())?;
+    let off_buf = backend.malloc(offb.len())?;
+    let out_buf = backend.malloc(xb.len())?;
+    backend.memcpy_h2d_sync(&x_buf, &xb, &stream)?;
+    backend.memcpy_h2d_sync(&w1_buf, &w1b, &stream)?;
+    backend.memcpy_h2d_sync(&w2_buf, &w2b, &stream)?;
+    backend.memcpy_h2d_sync(&off_buf, &offb, &stream)?;
+    backend.zero_device_buf(&out_buf, &stream)?;
+
+    let tx = HgTensor::row_major_2d(x_buf.ptr, tok, h, HG_BF16);
+    let tw1 = HgTensor::row_major_3d(w1_buf.ptr, ne, 2 * inter, h, HG_BF16);
+    let tw2 = HgTensor::row_major_3d(w2_buf.ptr, ne, h, inter, HG_BF16);
+    let toff = HgTensor::row_major_1d(off_buf.ptr, ne + 1, HG_I32);
+    let mut tout = HgTensor::row_major_2d(out_buf.ptr, tok, h, HG_BF16);
+
+    let mut ws_bytes = 0usize;
+    backend.check(
+        unsafe { ws_fn(&tx, &tw1, &tw2, &toff, &tout, &mut ws_bytes) },
+        "moe_grouped_gemm_workspace",
+    )?;
+    let ws = backend.malloc(ws_bytes)?;
+
+    run_sys_compliance_harness(backend, spec, label, &stream, &out_buf, xb.len(), || {
+        backend.check(
+            unsafe { run_fn(&tx, &tw1, &tw2, &toff, &mut tout, 0.0, ws.ptr, ws.bytes, stream.ptr) },
+            "moe_grouped_gemm",
+        )
+    })
+}
+
+fn check_mla_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -> Result<Gate2Entry> {
+    let label = "OP-A3_sys";
+    let Some(ws_fn) = backend.vt().mla_prefill_workspace else {
+        return Ok(skipped_entry(label, "mla_prefill_workspace is NULL"));
+    };
+    let Some(run_fn) = backend.vt().mla_prefill else {
+        return Ok(skipped_entry(label, "mla_prefill is NULL"));
+    };
+
+    let (sq, skv, hq, hd, rd, topk) = if backend.caps.is_reference_cpu != 0 {
+        (2i64, 64i64, 4i64, 512i64, 64i64, 32i64)
+    } else {
+        (16i64, 512i64, 64i64, 512i64, 64i64, 128i64)
+    };
+    let mut rng = Rng::new(3031);
+    let qb = vec_to_bf16_bytes(&(0..(sq * hq * hd) as usize).map(|_| rng.next_f32(-0.5, 0.5)).collect::<Vec<_>>());
+    let kvb = vec_to_bf16_bytes(&(0..(skv * hd) as usize).map(|_| rng.next_f32(-0.5, 0.5)).collect::<Vec<_>>());
+    let mut idx = vec![0i32; (sq * topk) as usize];
+    for t in 0..(sq as usize) {
+        for j in 0..(topk as usize) {
+            idx[t * (topk as usize) + j] = ((t * 7 + j) % (skv as usize)) as i32;
+        }
+    }
+    let idxb = i32_slice_to_bytes(&idx);
+    let pos: Vec<i32> = (0..sq as i32).collect();
+    let posb = i32_slice_to_bytes(&pos);
+    let max_pos = (sq + 8) as usize;
+    let mut cs = vec![0.0f32; max_pos * (rd as usize)];
+    for p in 0..max_pos {
+        for j in 0..(rd as usize / 2) {
+            let ang = (p as f32) * (1.0f32 / (10000.0f32.powf((2 * j) as f32 / (rd as f32))));
+            cs[p * (rd as usize) + j] = ang.cos();
+            cs[p * (rd as usize) + (rd as usize / 2) + j] = ang.sin();
+        }
+    }
+    let csb = f32_slice_to_bytes(&cs);
+
+    let stream = backend.stream_create()?;
+    let q_buf = backend.malloc(qb.len())?;
+    let kv_buf = backend.malloc(kvb.len())?;
+    let idx_buf = backend.malloc(idxb.len())?;
+    let pos_buf = backend.malloc(posb.len())?;
+    let cs_buf = backend.malloc(csb.len())?;
+    let out_buf = backend.malloc(qb.len())?;
+    let lse_buf = backend.malloc((sq * hq * 4) as usize)?;
+    backend.memcpy_h2d_sync(&q_buf, &qb, &stream)?;
+    backend.memcpy_h2d_sync(&kv_buf, &kvb, &stream)?;
+    backend.memcpy_h2d_sync(&idx_buf, &idxb, &stream)?;
+    backend.memcpy_h2d_sync(&pos_buf, &posb, &stream)?;
+    backend.memcpy_h2d_sync(&cs_buf, &csb, &stream)?;
+    backend.zero_device_buf(&out_buf, &stream)?;
+
+    let tq = HgTensor::row_major_3d(q_buf.ptr, sq, hq, hd, HG_BF16);
+    let tkv = HgTensor::row_major_3d(kv_buf.ptr, skv, 1, hd, HG_BF16);
+    let tidx = HgTensor::row_major_3d(idx_buf.ptr, sq, 1, topk, HG_I32);
+    let tpos = HgTensor::row_major_1d(pos_buf.ptr, sq, HG_I32);
+    let tcs = HgTensor::row_major_2d(cs_buf.ptr, max_pos as i64, rd, HG_F32);
+    let mut tout = HgTensor::row_major_3d(out_buf.ptr, sq, hq, hd, HG_BF16);
+    let mut tlse = HgTensor::row_major_2d(lse_buf.ptr, sq, hq, HG_F32);
+
+    let args = HgMlaArgs {
+        q: &tq,
+        kv: &tkv,
+        indices: &tidx,
+        topk_length: ptr::null(),
+        page_table: ptr::null(),
+        seq_lens: ptr::null(),
+        cu_seqlens_q: ptr::null(),
+        token_positions: &tpos,
+        cos_sin_cache: &tcs,
+        attn_sink: ptr::null(),
+        out: &mut tout,
+        softmax_lse: &mut tlse,
+        sm_scale: (hd as f32).powf(-0.5),
+        rms_norm_eps: spec.meta.rms_norm_eps,
+        enable_q_norm: 1,
+        sliding_window: 128,
+        rope_dim: rd as i32,
+        is_causal: 1,
+        is_decode: 0,
+        reserved: 0,
+    };
+
+    let mut ws_bytes = 0usize;
+    backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "mla_prefill_workspace")?;
+    let ws = backend.malloc(ws_bytes)?;
+
+    run_sys_compliance_harness(backend, spec, label, &stream, &out_buf, qb.len(), || {
+        backend.check(
+            unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) },
+            "mla_prefill",
+        )
+    })
+}
+
+fn check_indexer_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -> Result<Gate2Entry> {
+    let label = "OP-A4_sys";
+    let Some(ws_fn) = backend.vt().indexer_topk_workspace else {
+        return Ok(skipped_entry(label, "indexer_topk_workspace is NULL"));
+    };
+    let Some(run_fn) = backend.vt().indexer_topk else {
+        return Ok(skipped_entry(label, "indexer_topk is NULL"));
+    };
+
+    let (sq, skv, nh, hd, topk) = if backend.caps.is_reference_cpu != 0 {
+        (2i64, 64i64, 8i64, 128i64, 16i32)
+    } else {
+        (8i64, 1024i64, 32i64, 128i64, 512i32)
+    };
+    let mut rng = Rng::new(4041);
+    let qb = vec_to_bf16_bytes(&(0..(sq * nh * hd) as usize).map(|_| rng.next_f32(-0.5, 0.5)).collect::<Vec<_>>());
+    let kb = vec_to_bf16_bytes(&(0..(skv * hd) as usize).map(|_| rng.next_f32(-0.5, 0.5)).collect::<Vec<_>>());
+    let wb = vec_to_bf16_bytes(&(0..(sq * nh) as usize).map(|_| rng.next_f32(0.1, 1.0)).collect::<Vec<_>>());
+    let starts = vec![0i32; sq as usize];
+    let ends = vec![skv as i32; sq as usize];
+
+    let stream = backend.stream_create()?;
+    let q_buf = backend.malloc(qb.len())?;
+    let k_buf = backend.malloc(kb.len())?;
+    let w_buf = backend.malloc(wb.len())?;
+    let st_buf = backend.malloc(starts.len() * 4)?;
+    let en_buf = backend.malloc(ends.len() * 4)?;
+    let sc_buf = backend.malloc((sq * skv * 2) as usize)?;
+    let out_buf = backend.malloc((sq * (topk as i64) * 4) as usize)?;
+    backend.memcpy_h2d_sync(&q_buf, &qb, &stream)?;
+    backend.memcpy_h2d_sync(&k_buf, &kb, &stream)?;
+    backend.memcpy_h2d_sync(&w_buf, &wb, &stream)?;
+    backend.memcpy_h2d_sync(&st_buf, &i32_slice_to_bytes(&starts), &stream)?;
+    backend.memcpy_h2d_sync(&en_buf, &i32_slice_to_bytes(&ends), &stream)?;
+    backend.zero_device_buf(&out_buf, &stream)?;
+
+    let tq = HgTensor::row_major_3d(q_buf.ptr, sq, nh, hd, HG_BF16);
+    let tk = HgTensor::row_major_2d(k_buf.ptr, skv, hd, HG_BF16);
+    let tw = HgTensor::row_major_2d(w_buf.ptr, sq, nh, HG_BF16);
+    let tst = HgTensor::row_major_1d(st_buf.ptr, sq, HG_I32);
+    let ten = HgTensor::row_major_1d(en_buf.ptr, sq, HG_I32);
+    let mut tsc = HgTensor::row_major_2d(sc_buf.ptr, sq, skv, HG_BF16);
+    let mut tout = HgTensor::row_major_2d(out_buf.ptr, sq, topk as i64, HG_I32);
+
+    let args = HgIndexerArgs {
+        q: &tq,
+        k: &tk,
+        weights: &tw,
+        cu_seq_len_k_start: &tst,
+        cu_seq_len_k_end: &ten,
+        scores: &mut tsc,
+        topk_indices: &mut tout,
+        top_k: topk,
+        reserved: 0,
+        softmax_scale: (hd as f32).powf(-0.5),
+        head_scale: 1.0 / (nh as f32),
+    };
+
+    let mut ws_bytes = 0usize;
+    backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "indexer_topk_workspace")?;
+    let ws = backend.malloc(ws_bytes)?;
+
+    run_sys_compliance_harness(
+        backend,
+        spec,
+        label,
+        &stream,
+        &out_buf,
+        (sq * (topk as i64) * 4) as usize,
+        || {
+            backend.check(
+                unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) },
+                "indexer_topk",
+            )
+        },
+    )
+}
+
 fn check_rmsnorm_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -> Result<Gate2Entry> {
+    let label = "OP-B1_sys";
     let Some(ws_fn) = backend.vt().rmsnorm_quant_workspace else {
-        return Ok(Gate2Entry {
-            check: "OP-B1_sys".into(),
-            status: "SKIPPED".into(),
-            mem_delta_bytes: None,
-            host_launch_us: None,
-            graph_match: None,
-            detail: "rmsnorm_quant_workspace is NULL".into(),
-        });
+        return Ok(skipped_entry(label, "rmsnorm_quant_workspace is NULL"));
     };
     let Some(run_fn) = backend.vt().rmsnorm_quant else {
-        return Ok(Gate2Entry {
-            check: "OP-B1_sys".into(),
-            status: "SKIPPED".into(),
-            mem_delta_bytes: None,
-            host_launch_us: None,
-            graph_match: None,
-            detail: "rmsnorm_quant is NULL".into(),
-        });
+        return Ok(skipped_entry(label, "rmsnorm_quant is NULL"));
     };
 
     let fix = RmsNormFixture::generate(32, 5120, 32, true, true, spec.meta.rms_norm_eps, 2025);
     let stream = backend.stream_create()?;
-    let xb = crate::math::u16_slice_to_bytes(&fix.x_u16);
-    let wb = crate::math::u16_slice_to_bytes(&fix.w_u16);
-    let rb = crate::math::u16_slice_to_bytes(&fix.res_u16);
+    let xb = u16_slice_to_bytes(&fix.x_u16);
+    let wb = u16_slice_to_bytes(&fix.w_u16);
+    let rb = u16_slice_to_bytes(&fix.res_u16);
 
     let x_buf = backend.malloc(xb.len())?;
     let w_buf = backend.malloc(wb.len())?;
@@ -301,74 +539,314 @@ fn check_rmsnorm_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -
     backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "rmsnorm_quant_workspace")?;
     let ws = backend.malloc(ws_bytes)?;
 
-    backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "rmsnorm_quant warmup")?;
-    stream.sync()?;
-    let mut eager_y = vec![0u8; (fix.m * fix.d) as usize];
-    backend.memcpy_d2h_sync(&mut eager_y, &y_buf, &stream)?;
-    let eager_hash = sha256_bytes(&eager_y);
+    run_sys_compliance_harness(backend, spec, label, &stream, &y_buf, (fix.m * fix.d) as usize, || {
+        backend.check(
+            unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) },
+            "rmsnorm_quant",
+        )
+    })
+}
 
-    let (free_before, _) = backend.mem_info()?;
-    let n_async = if backend.caps.is_reference_cpu != 0 { 10 } else { 100 };
-    let t0 = Instant::now();
-    for _ in 0..n_async {
-        backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "rmsnorm_quant async")?;
-    }
-    let host_elapsed_us = (t0.elapsed().as_secs_f64() * 1e6) / (n_async as f64);
-    stream.sync()?;
-    let (free_after, _) = backend.mem_info()?;
-    let mem_delta = (free_before as i64) - (free_after as i64);
+fn check_kv_norm_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -> Result<Gate2Entry> {
+    let label = "OP-B2_sys";
+    let Some(ws_fn) = backend.vt().kv_norm_rope_write_workspace else {
+        return Ok(skipped_entry(label, "kv_norm_rope_write_workspace is NULL"));
+    };
+    let Some(run_fn) = backend.vt().kv_norm_rope_write else {
+        return Ok(skipped_entry(label, "kv_norm_rope_write is NULL"));
+    };
 
-    let mut graph_match = None;
-    if backend.caps.supports_graph != 0 {
-        let gexec = GraphExec::capture_one(&stream, || {
-            backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "rmsnorm_quant graph")
-        })?;
-        backend.zero_device_buf(&y_buf, &stream)?;
-        for _ in 0..spec.gates.system.graph_replays {
-            gexec.launch(&stream)?;
+    let (n, d, rd) = (32i64, 512i64, 64i32);
+    let mut rng = Rng::new(5051);
+    let kvb = vec_to_bf16_bytes(&(0..(n * d) as usize).map(|_| rng.next_f32(-1.0, 1.0)).collect::<Vec<_>>());
+    let wb = vec_to_bf16_bytes(&(0..d as usize).map(|_| rng.next_f32(0.5, 1.5)).collect::<Vec<_>>());
+    let pos: Vec<i32> = (0..n as i32).collect();
+    let max_pos = (n + 8) as usize;
+    let mut cs = vec![0.0f32; max_pos * (rd as usize)];
+    for p in 0..max_pos {
+        for j in 0..(rd as usize / 2) {
+            let ang = (p as f32) * 0.01f32 * ((j + 1) as f32);
+            cs[p * (rd as usize) + j] = ang.cos();
+            cs[p * (rd as usize) + (rd as usize / 2) + j] = ang.sin();
         }
-        stream.sync()?;
-        let mut gy = vec![0u8; (fix.m * fix.d) as usize];
-        backend.memcpy_d2h_sync(&mut gy, &y_buf, &stream)?;
-        graph_match = Some(sha256_bytes(&gy) == eager_hash);
     }
+    let slots: Vec<i32> = (0..n as i32).collect();
+    let block_size = 64i64;
+    let blocks = (n + block_size - 1) / block_size;
 
-    let async_ok = backend.caps.is_reference_cpu != 0
-        || host_elapsed_us < spec.gates.system.max_host_launch_us;
-    let ok = mem_delta == 0 && async_ok && graph_match.unwrap_or(true);
-    Ok(Gate2Entry {
-        check: "OP-B1_sys".into(),
-        status: if ok { "PASS" } else { "FAIL" }.into(),
-        mem_delta_bytes: Some(mem_delta),
-        host_launch_us: Some(host_elapsed_us),
-        graph_match,
-        detail: format!(
-            "mem_delta={}B host_launch={:.2}us graph_match={:?}",
-            mem_delta, host_elapsed_us, graph_match
-        ),
+    let stream = backend.stream_create()?;
+    let kv_buf = backend.malloc(kvb.len())?;
+    let w_buf = backend.malloc(wb.len())?;
+    let pos_buf = backend.malloc(pos.len() * 4)?;
+    let cs_buf = backend.malloc(cs.len() * 4)?;
+    let out_buf = backend.malloc(kvb.len())?;
+    let cache_buf = backend.malloc((blocks * block_size * 528) as usize)?;
+    let slot_buf = backend.malloc(slots.len() * 4)?;
+    backend.memcpy_h2d_sync(&kv_buf, &kvb, &stream)?;
+    backend.memcpy_h2d_sync(&w_buf, &wb, &stream)?;
+    backend.memcpy_h2d_sync(&pos_buf, &i32_slice_to_bytes(&pos), &stream)?;
+    backend.memcpy_h2d_sync(&cs_buf, &f32_slice_to_bytes(&cs), &stream)?;
+    backend.memcpy_h2d_sync(&slot_buf, &i32_slice_to_bytes(&slots), &stream)?;
+    backend.zero_device_buf(&out_buf, &stream)?;
+    backend.zero_device_buf(&cache_buf, &stream)?;
+
+    let tkv = HgTensor::row_major_3d(kv_buf.ptr, n, 1, d, HG_BF16);
+    let tw = HgTensor::row_major_1d(w_buf.ptr, d, HG_BF16);
+    let tpos = HgTensor::row_major_1d(pos_buf.ptr, n, HG_I32);
+    let tcs = HgTensor::row_major_2d(cs_buf.ptr, max_pos as i64, rd as i64, HG_F32);
+    let mut tout = HgTensor::row_major_3d(out_buf.ptr, n, 1, d, HG_BF16);
+    let mut tcache = HgTensor::row_major_3d(cache_buf.ptr, blocks, block_size, 528, HG_U8);
+    let tslot = HgTensor::row_major_1d(slot_buf.ptr, n, HG_I32);
+
+    let args = HgKvNormRopeArgs {
+        kv: &tkv,
+        weight: &tw,
+        positions: &tpos,
+        cos_sin_cache: &tcs,
+        out: &mut tout,
+        kv_cache: &mut tcache,
+        slot_mapping: &tslot,
+        norm_eps: spec.meta.rms_norm_eps,
+        rope_dim: rd,
+        rope_offset: (d as i32) - rd,
+        cast_back: 1,
+        group_size: 32,
+        reserved: 0,
+    };
+
+    let mut ws_bytes = 0usize;
+    backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "kv_norm_rope_write_workspace")?;
+    let ws = backend.malloc(ws_bytes)?;
+
+    run_sys_compliance_harness(backend, spec, label, &stream, &out_buf, kvb.len(), || {
+        backend.check(
+            unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) },
+            "kv_norm_rope_write",
+        )
+    })
+}
+
+fn check_router_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -> Result<Gate2Entry> {
+    let label = "OP-B3_sys";
+    let Some(ws_fn) = backend.vt().moe_router_gate_workspace else {
+        return Ok(skipped_entry(label, "moe_router_gate_workspace is NULL"));
+    };
+    let Some(run_fn) = backend.vt().moe_router_gate else {
+        return Ok(skipped_entry(label, "moe_router_gate is NULL"));
+    };
+
+    let (t, e, h, k) = if backend.caps.is_reference_cpu != 0 {
+        (4i64, 32i64, 128i64, 6i32)
+    } else {
+        (32i64, 384i64, 5120i64, 6i32)
+    };
+    let mut rng = Rng::new(6061);
+    let xb = vec_to_bf16_bytes(&(0..(t * h) as usize).map(|_| rng.next_f32(-0.5, 0.5)).collect::<Vec<_>>());
+    let wb = vec_to_bf16_bytes(&(0..(e * h) as usize).map(|_| rng.next_f32(-0.2, 0.2)).collect::<Vec<_>>());
+    let bias: Vec<f32> = (0..e as usize).map(|_| rng.next_f32(-0.1, 0.1)).collect();
+
+    let stream = backend.stream_create()?;
+    let x_buf = backend.malloc(xb.len())?;
+    let w_buf = backend.malloc(wb.len())?;
+    let b_buf = backend.malloc(bias.len() * 4)?;
+    let idx_buf = backend.malloc((t * (k as i64) * 4) as usize)?;
+    let wt_buf = backend.malloc((t * (k as i64) * 4) as usize)?;
+    backend.memcpy_h2d_sync(&x_buf, &xb, &stream)?;
+    backend.memcpy_h2d_sync(&w_buf, &wb, &stream)?;
+    backend.memcpy_h2d_sync(&b_buf, &f32_slice_to_bytes(&bias), &stream)?;
+    backend.zero_device_buf(&wt_buf, &stream)?;
+
+    let tx = HgTensor::row_major_2d(x_buf.ptr, t, h, HG_BF16);
+    let tw = HgTensor::row_major_2d(w_buf.ptr, e, h, HG_BF16);
+    let tb = HgTensor::row_major_1d(b_buf.ptr, e, HG_F32);
+    let mut tidx = HgTensor::row_major_2d(idx_buf.ptr, t, k as i64, HG_I32);
+    let mut twt = HgTensor::row_major_2d(wt_buf.ptr, t, k as i64, HG_F32);
+
+    let args = HgMoeGateArgs {
+        x: &tx,
+        weight: &tw,
+        bias: &tb,
+        mask: ptr::null(),
+        topk_idx: &mut tidx,
+        topk_weights: &mut twt,
+        expert_counts: ptr::null_mut(),
+        permute_indices: ptr::null_mut(),
+        num_topk: k,
+        routed_scaling_factor: 2.5,
+    };
+
+    let mut ws_bytes = 0usize;
+    backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "moe_router_gate_workspace")?;
+    let ws = backend.malloc(ws_bytes)?;
+
+    run_sys_compliance_harness(
+        backend,
+        spec,
+        label,
+        &stream,
+        &wt_buf,
+        (t * (k as i64) * 4) as usize,
+        || {
+            backend.check(
+                unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) },
+                "moe_router_gate",
+            )
+        },
+    )
+}
+
+fn check_mhc_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -> Result<Gate2Entry> {
+    let label = "OP-B4_sys";
+    let Some(pre_ws) = backend.vt().mhc_pre_mix_workspace else {
+        return Ok(skipped_entry(label, "mhc_pre_mix_workspace is NULL"));
+    };
+    let Some(pre_fn) = backend.vt().mhc_pre_mix else {
+        return Ok(skipped_entry(label, "mhc_pre_mix is NULL"));
+    };
+    let Some(post_fn) = backend.vt().mhc_post_mix else {
+        return Ok(skipped_entry(label, "mhc_post_mix is NULL"));
+    };
+
+    let (n, h) = (32i64, 5120i64);
+    let mut rng = Rng::new(7071);
+    let trb = vec_to_bf16_bytes(&(0..(n * 4 * h) as usize).map(|_| rng.next_f32(-0.5, 0.5)).collect::<Vec<_>>());
+    let im: Vec<f32> = (0..(n * 24) as usize).map(|_| rng.next_f32(-0.2, 0.2)).collect();
+    let sc = vec![0.1f32, 0.1f32, 0.1f32];
+    let base: Vec<f32> = (0..24).map(|_| rng.next_f32(-0.1, 0.1)).collect();
+    let loutb = vec_to_bf16_bytes(&(0..(n * h) as usize).map(|_| rng.next_f32(-0.5, 0.5)).collect::<Vec<_>>());
+
+    let stream = backend.stream_create()?;
+    let tr_buf = backend.malloc(trb.len())?;
+    let im_buf = backend.malloc(im.len() * 4)?;
+    let sc_buf = backend.malloc(12)?;
+    let bs_buf = backend.malloc(24 * 4)?;
+    let pre_buf = backend.malloc((n * 4 * 4) as usize)?;
+    let post_buf = backend.malloc((n * 4 * 4) as usize)?;
+    let comb_buf = backend.malloc((n * 16 * 4) as usize)?;
+    let mix_buf = backend.malloc(loutb.len())?;
+    let lout_buf = backend.malloc(loutb.len())?;
+    let out_buf = backend.malloc(trb.len())?;
+
+    backend.memcpy_h2d_sync(&tr_buf, &trb, &stream)?;
+    backend.memcpy_h2d_sync(&im_buf, &f32_slice_to_bytes(&im), &stream)?;
+    backend.memcpy_h2d_sync(&sc_buf, &f32_slice_to_bytes(&sc), &stream)?;
+    backend.memcpy_h2d_sync(&bs_buf, &f32_slice_to_bytes(&base), &stream)?;
+    backend.memcpy_h2d_sync(&lout_buf, &loutb, &stream)?;
+    backend.zero_device_buf(&out_buf, &stream)?;
+
+    let ttr = HgTensor::row_major_3d(tr_buf.ptr, n, 4, h, HG_BF16);
+    let tim = HgTensor::row_major_2d(im_buf.ptr, n, 24, HG_F32);
+    let tsc = HgTensor::row_major_1d(sc_buf.ptr, 3, HG_F32);
+    let tbs = HgTensor::row_major_1d(bs_buf.ptr, 24, HG_F32);
+    let mut tpre = HgTensor::row_major_2d(pre_buf.ptr, n, 4, HG_F32);
+    let mut tpost = HgTensor::row_major_2d(post_buf.ptr, n, 4, HG_F32);
+    let mut tcomb = HgTensor::row_major_3d(comb_buf.ptr, n, 4, 4, HG_F32);
+    let mut tmix = HgTensor::row_major_2d(mix_buf.ptr, n, h, HG_BF16);
+    let tlout = HgTensor::row_major_2d(lout_buf.ptr, n, h, HG_BF16);
+    let mut tout = HgTensor::row_major_3d(out_buf.ptr, n, 4, h, HG_BF16);
+
+    let pre_args = HgMhcPreArgs {
+        x_trunk: &ttr,
+        input_mixes: &tim,
+        mhc_scale: &tsc,
+        mhc_base: &tbs,
+        pre_mix: &mut tpre,
+        post_mix: &mut tpost,
+        comb_sinkhorn: &mut tcomb,
+        out_mixed: &mut tmix,
+        sinkhorn_eps: spec.meta.hc_eps,
+        sinkhorn_iters: spec.meta.sinkhorn_iters,
+    };
+    let post_args = HgMhcPostArgs {
+        comb_sinkhorn: &tcomb,
+        residual: &ttr,
+        post_mix: &tpost,
+        layer_out: &tlout,
+        out_trunk: &mut tout,
+    };
+
+    let mut ws_bytes = 0usize;
+    backend.check(unsafe { pre_ws(&pre_args, &mut ws_bytes) }, "mhc_pre_mix_workspace")?;
+    let ws = backend.malloc(ws_bytes)?;
+
+    run_sys_compliance_harness(backend, spec, label, &stream, &out_buf, trb.len(), || {
+        backend.check(
+            unsafe { pre_fn(&pre_args, ws.ptr, ws.bytes, stream.ptr) },
+            "mhc_pre_mix",
+        )?;
+        backend.check(
+            unsafe { post_fn(&post_args, ptr::null_mut(), 0, stream.ptr) },
+            "mhc_post_mix",
+        )
+    })
+}
+
+fn check_sampling_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -> Result<Gate2Entry> {
+    let label = "OP-B5_sys";
+    let Some(ws_fn) = backend.vt().sampling_top2_workspace else {
+        return Ok(skipped_entry(label, "sampling_top2_workspace is NULL"));
+    };
+    let Some(run_fn) = backend.vt().sampling_top2 else {
+        return Ok(skipped_entry(label, "sampling_top2 is NULL"));
+    };
+
+    let (b, v) = if backend.caps.is_reference_cpu != 0 {
+        (1i64, 2048i64)
+    } else {
+        (8i64, 129280i64)
+    };
+    let mut rng = Rng::new(8081);
+    let lb = vec_to_bf16_bytes(&(0..(b * v) as usize).map(|_| rng.next_f32(-4.0, 4.0)).collect::<Vec<_>>());
+    let stream = backend.stream_create()?;
+    let l_buf = backend.malloc(lb.len())?;
+    let i1_buf = backend.malloc((b * 4) as usize)?;
+    let i2_buf = backend.malloc((b * 4) as usize)?;
+    let v1_buf = backend.malloc((b * 4) as usize)?;
+    let v2_buf = backend.malloc((b * 4) as usize)?;
+    let nf_buf = backend.malloc((b * 4) as usize)?;
+    backend.memcpy_h2d_sync(&l_buf, &lb, &stream)?;
+    backend.zero_device_buf(&i1_buf, &stream)?;
+
+    let tl = HgTensor::row_major_2d(l_buf.ptr, b, v, HG_BF16);
+    let mut ti1 = HgTensor::row_major_1d(i1_buf.ptr, b, HG_I32);
+    let mut ti2 = HgTensor::row_major_1d(i2_buf.ptr, b, HG_I32);
+    let mut tv1 = HgTensor::row_major_1d(v1_buf.ptr, b, HG_F32);
+    let mut tv2 = HgTensor::row_major_1d(v2_buf.ptr, b, HG_F32);
+    let mut tnf = HgTensor::row_major_1d(nf_buf.ptr, b, HG_I32);
+
+    let args = HgSamplingTop2Args {
+        logits: &tl,
+        top1_index: &mut ti1,
+        top2_index: &mut ti2,
+        top1_value: &mut tv1,
+        top2_value: &mut tv2,
+        nonfinite: &mut tnf,
+    };
+
+    let mut ws_bytes = 0usize;
+    backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "sampling_top2_workspace")?;
+    let ws = backend.malloc(ws_bytes)?;
+
+    run_sys_compliance_harness(backend, spec, label, &stream, &i1_buf, (b * 4) as usize, || {
+        backend.check(
+            unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) },
+            "sampling_top2",
+        )
     })
 }
 
 fn check_ep8_multiprocess(backend: &LoadedBackend) -> Result<Gate2Entry> {
     if backend.vt().ep_create.is_none() || backend.vt().ep_dispatch.is_none() {
-        return Ok(Gate2Entry {
-            check: "ep8_8process_concurrency".into(),
-            status: "SKIPPED".into(),
-            mem_delta_bytes: None,
-            host_launch_us: None,
-            graph_match: None,
-            detail: "OP-A5 not implemented".into(),
-        });
+        return Ok(skipped_entry("ep8_8process_concurrency", "OP-A5 not implemented"));
     }
     if backend.caps.is_reference_cpu == 0 && backend.caps.num_devices < 8 {
-        return Ok(Gate2Entry {
-            check: "ep8_8process_concurrency".into(),
-            status: "SKIPPED".into(),
-            mem_delta_bytes: None,
-            host_launch_us: None,
-            graph_match: None,
-            detail: format!("requires 8 devices for multi-GPU EP8 (visible={})", backend.caps.num_devices),
-        });
+        return Ok(skipped_entry(
+            "ep8_8process_concurrency",
+            &format!(
+                "requires 8 devices for multi-GPU EP8 (visible={})",
+                backend.caps.num_devices
+            ),
+        ));
     }
 
     let exe = std::env::current_exe().context("cannot resolve current executable path")?;
@@ -435,11 +913,32 @@ pub fn run_gate2(
             entries.push(check_gemm_system_compliance(backend, spec, true)?);
         }
     }
-    if ops.contains(&OpId::OpB1) {
-        entries.push(check_rmsnorm_system_compliance(backend, spec)?);
+    if ops.contains(&OpId::OpA2) {
+        entries.push(check_moe_system_compliance(backend, spec)?);
+    }
+    if ops.contains(&OpId::OpA3) {
+        entries.push(check_mla_system_compliance(backend, spec)?);
+    }
+    if ops.contains(&OpId::OpA4) {
+        entries.push(check_indexer_system_compliance(backend, spec)?);
     }
     if ops.contains(&OpId::OpA5) {
         entries.push(check_ep8_multiprocess(backend)?);
+    }
+    if ops.contains(&OpId::OpB1) {
+        entries.push(check_rmsnorm_system_compliance(backend, spec)?);
+    }
+    if ops.contains(&OpId::OpB2) {
+        entries.push(check_kv_norm_system_compliance(backend, spec)?);
+    }
+    if ops.contains(&OpId::OpB3) {
+        entries.push(check_router_system_compliance(backend, spec)?);
+    }
+    if ops.contains(&OpId::OpB4) {
+        entries.push(check_mhc_system_compliance(backend, spec)?);
+    }
+    if ops.contains(&OpId::OpB5) {
+        entries.push(check_sampling_system_compliance(backend, spec)?);
     }
     Ok(entries)
 }

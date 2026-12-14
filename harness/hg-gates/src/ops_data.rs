@@ -506,20 +506,14 @@ pub fn make_moe_fixture(
         .map(|_| rng.next_bf16(-0.5, 0.5))
         .collect();
     let mut offsets = vec![0i32; (num_experts + 1) as usize];
+    let base = total_tokens / num_experts;
+    let rem = total_tokens % num_experts;
     let mut cur = 0i32;
     for e in 0..(num_experts as usize) {
-        let take = if e < (total_tokens as usize) { 1 } else { 0 };
         offsets[e] = cur;
-        cur += take;
+        cur += (base + if (e as i64) < rem { 1 } else { 0 }) as i32;
     }
-    offsets[num_experts as usize] = total_tokens as i32;
-    // Distribute remaining tokens on expert 0 if total_tokens > num_experts
-    if total_tokens > num_experts {
-        let extra = (total_tokens - num_experts) as i32;
-        for e in 1..=(num_experts as usize) {
-            offsets[e] += extra;
-        }
-    }
+    offsets[num_experts as usize] = cur;
     (x, w1, w2, offsets)
 }
 
