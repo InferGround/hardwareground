@@ -34,6 +34,9 @@ struct Args {
     #[arg(long, default_value_t = false, help = "Benchmark non-parity shapes even on CPU reference")]
     all_shapes: bool,
 
+    #[arg(long, default_value_t = false, help = "Run chained dsv41f single-layer + 4-step decode anti-drift verification")]
+    anti_drift: bool,
+
     #[arg(long, help = "Write Markdown report to this path")]
     report_md: Option<PathBuf>,
 
@@ -58,6 +61,36 @@ fn main() -> Result<()> {
         let dir = args.ep_dir.as_deref().unwrap_or("/tmp");
         let tag = args.ep_tag.as_deref().unwrap_or("ep");
         return run_ep_worker(&args.backend, dir, tag, args.ep_rank, args.ep_ranks);
+    }
+
+    if args.anti_drift {
+        let spec = hg_gates::spec::SpecConfig::load(&args.spec)?;
+        let ref_path = args.ref_backend.as_deref().unwrap_or(&args.backend);
+        let report = hg_gates::anti_drift::run_anti_drift(
+            &args.backend,
+            ref_path,
+            args.device,
+            spec.meta.rms_norm_eps,
+            spec.meta.hc_eps,
+        )?;
+        let md = hg_gates::anti_drift::format_anti_drift_markdown(&report);
+        if let Some(ref md_path) = args.report_md {
+            if let Some(parent) = md_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(md_path, &md)?;
+        }
+        if let Some(ref json_path) = args.report_json {
+            if let Some(parent) = json_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(json_path, serde_json::to_string_pretty(&report)?)?;
+        }
+        println!("{}", md);
+        if !report.overall_pass {
+            process::exit(1);
+        }
+        return Ok(());
     }
 
     let gate = GateMode::parse(&args.gate)?;

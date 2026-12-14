@@ -1,0 +1,9 @@
+repo: https://github.com/deepseek-ai/DeepJIT
+commit: 2efdab421e1cfb17fe8bc20e11ca72aa6d0e6c43
+source: DeepGEMM third-party/deep_jit submodule at 1fc9c66975ee322d628b3288534ca0e9ce12a64d
+license: MIT (see LICENSE)
+note: DeepEP's own submodule pins cba802df081985141eeee36803685775c183a047; this tree is the DeepGEMM pin, which exposes the lazy_cuMem* driver wrappers DeepGEMM needs. Revisit if DeepEP fails to build.
+modifications: python package and tests removed; one code change: include/deep_jit/utils/gil.hpp gains a
+  D41F_NO_PYBIND guard (a local patch): with the macro defined, pybind11/pybind11.h is not included and
+  deep_jit::GilScopedRelease is an empty class (no Python, so no GIL to release), so the vendor shim links
+  without libpython; without the macro the header is the upstream one. ds41f-shim/build.rs defines the macro.

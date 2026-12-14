@@ -1,0 +1,5 @@
+repo: https://github.com/deepseek-ai/DeepSelect
+commit: bfa4507d935f17ebfc3d0f00ff7d3c9a4d0e5c18
+source: DeepInfer vendor/DeepSelect submodule (DeepInfer 774ce244b87cc0eb8d4b94ab9f5de2ab22049f01)
+license: MIT (see LICENSE)
+modifications: python packaging, assets and tests removed; CJK characters in comments replaced by spaces (repo English-only gate); torch/extension.h replaced by torch/torch.h so the build needs no Python.h

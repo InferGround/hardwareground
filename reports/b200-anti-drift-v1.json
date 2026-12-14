@@ -1,0 +1,56 @@
+{
+  "target_backend": "b200-pure-source",
+  "ref_backend": "cpu-ref",
+  "broker_job_id": "20261214-210358-1460",
+  "overall_pass": true,
+  "stages": [
+    {
+      "stage": "prefill_attn_sublayer",
+      "status": "PASS",
+      "cosine": 0.9999962761720554,
+      "rel_l2": 0.0027631573429423577,
+      "exact_match": true,
+      "detail": "OP-B4+B1+A1(FP8)+B2+A4+A3+A1+B4 indexer_exact=true"
+    },
+    {
+      "stage": "prefill_moe_sublayer",
+      "status": "PASS",
+      "cosine": 0.9999787466869096,
+      "rel_l2": 0.006565120811648575,
+      "exact_match": true,
+      "detail": "OP-B4+B1+B3+A5+A2+A5+B4 router_exact=true"
+    },
+    {
+      "stage": "decode_step_0",
+      "status": "PASS",
+      "cosine": 0.9999286050080777,
+      "rel_l2": 0.012061248064395572,
+      "exact_match": true,
+      "detail": "top1=32 (ref=32) sampled=32 (ref=32)"
+    },
+    {
+      "stage": "decode_step_1",
+      "status": "PASS",
+      "cosine": 0.9997612755402824,
+      "rel_l2": 0.02443634993245819,
+      "exact_match": true,
+      "detail": "top1=2 (ref=2) sampled=589 (ref=589)"
+    },
+    {
+      "stage": "decode_step_2",
+      "status": "PASS",
+      "cosine": 0.9998136520704582,
+      "rel_l2": 0.02291428523497413,
+      "exact_match": true,
+      "detail": "top1=2 (ref=2) sampled=2 (ref=2)"
+    },
+    {
+      "stage": "decode_step_3",
+      "status": "PASS",
+      "cosine": 0.9998312499441921,
+      "rel_l2": 0.018547996625582534,
+      "exact_match": true,
+      "detail": "top1=2 (ref=2) sampled=2 (ref=2)"
+    }
+  ]
+}

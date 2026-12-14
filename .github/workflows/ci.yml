@@ -1,0 +1,55 @@
+name: HardwareGround CPU-Only CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-cpu:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Enforce pure-English code gate
+        run: ./scripts/check-code-english.sh --strict
+
+      - name: Enforce strict C99/C++17 ABI cleanliness gate
+        run: ./scripts/check-abi-clean.sh
+
+      - name: Verify B200 pure-source vendor snapshot integrity
+        run: ./scripts/snapshot-b200-deps.sh --check
+
+      - name: Build & test Rust harness workspace
+        run: |
+          cargo test --workspace
+          cargo build --release
+
+      - name: Build cpu-ref and template-vendor backends
+        run: |
+          ./backends/cpu-ref/build.sh
+          ./backends/template-vendor/build.sh
+          ./scripts/check-no-python.sh ./backends/cpu-ref/build/libhg_cpu_ref.so
+          ./scripts/check-no-python.sh ./backends/template-vendor/build/libhg_template_vendor.so
+
+      - name: Verify template-vendor Phase 0 smoke
+        run: |
+          ./target/release/hg-verify \
+            --backend ./backends/template-vendor/build/libhg_template_vendor.so \
+            --ref-backend ./backends/cpu-ref/build/libhg_cpu_ref.so \
+            --gate 1 --ops rt01,rt02
+
+      - name: Verify cpu-ref full 3-gate suite
+        run: |
+          ./target/release/hg-verify \
+            --backend ./backends/cpu-ref/build/libhg_cpu_ref.so \
+            --ref-backend ./backends/cpu-ref/build/libhg_cpu_ref.so \
+            --gate all
+
+      - name: Verify chained dsv41f anti-drift smoke (cpu-ref)
+        run: ./scripts/check-anti-drift.sh

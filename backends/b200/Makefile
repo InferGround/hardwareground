@@ -1,8 +1,16 @@
 HG_INFERGROUND_ROOT ?= /data/agy/inferground
 CUDA_HOME ?= /usr/local/cuda
 HG_CUTLASS_DIR ?= /home/codex/dsv41f-deps/cutlass/include
+USE_INFERGROUND_VENDOR ?= 0
 
+LOCAL_VENDOR  := $(CURDIR)/vendor
+ifeq ($(USE_INFERGROUND_VENDOR),1)
 VENDOR_ROOT   := $(HG_INFERGROUND_ROOT)/models/dsv41f/b200x8/vendor
+else ifneq ($(wildcard $(LOCAL_VENDOR)/DeepGEMM/deep_gemm/include/deep_gemm),)
+VENDOR_ROOT   := $(LOCAL_VENDOR)
+else
+VENDOR_ROOT   := $(HG_INFERGROUND_ROOT)/models/dsv41f/b200x8/vendor
+endif
 DEEPGEMM_ROOT := $(VENDOR_ROOT)/DeepGEMM/deep_gemm
 DEEPGEMM_INC  := $(DEEPGEMM_ROOT)/include
 DEEPGEMM_CSRC := $(VENDOR_ROOT)/DeepGEMM/csrc

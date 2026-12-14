@@ -1,0 +1,6 @@
+repo: https://github.com/deepseek-ai/DeepGEMM
+commit: 1fc9c66975ee322d628b3288534ca0e9ce12a64d
+source: DeepInfer vendor/DeepGEMM submodule (DeepInfer 774ce244b87cc0eb8d4b94ab9f5de2ab22049f01)
+license: MIT (see LICENSE)
+note: vendored copy; do not upgrade without updating vendor/README.md and this PIN and re-running the DSV41F parity tests
+modifications: python packaging removed; torch/python.h replaced by torch/torch.h (22 files); register_apis(pybind11::module_&) guarded by D41F_NO_PYBIND (11 files) so the shim needs no libpython

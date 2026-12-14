@@ -52,9 +52,14 @@ echo "[2/3] Checking pure-source ldd whitelist..."
 bash "$REPO_ROOT/scripts/check-no-python.sh" --strict-b200 "$REPO_ROOT/backends/b200/build/libhg_b200.so"
 bash "$REPO_ROOT/scripts/check-no-python.sh" "$REPO_ROOT/backends/cpu-ref/build/libhg_cpu_ref.so"
 
+DEEPGEMM_DIR="$REPO_ROOT/backends/b200/vendor/DeepGEMM"
+if [[ ! -d "$DEEPGEMM_DIR/deep_gemm/include" ]]; then
+  DEEPGEMM_DIR="$IG_ROOT/models/dsv41f/b200x8/vendor/DeepGEMM"
+fi
+
 CMD="export PATH=\"$HOME/.cargo/bin:/usr/local/cuda/bin:\$PATH\"; "
 CMD+="export HG_INFERGROUND_ROOT=\"$IG_ROOT\"; "
-CMD+="export HG_DEEPGEMM_ROOT=\"$IG_ROOT/models/dsv41f/b200x8/vendor/DeepGEMM\"; "
+CMD+="export HG_DEEPGEMM_ROOT=\"$DEEPGEMM_DIR\"; "
 CMD+="export HG_CUTLASS_DIR=\"${HG_CUTLASS_DIR:-/home/codex/dsv41f-deps/cutlass/include}\"; "
 CMD+="\"$REPO_ROOT/target/release/hg-verify\" "
 CMD+="--backend \"$REPO_ROOT/backends/b200/build/libhg_b200.so\" "

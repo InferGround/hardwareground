@@ -1,0 +1,5 @@
+repo: https://github.com/deepseek-ai/FlashMLA
+commit: 2e5429fc5653bab6e081f09477126f731882a6a9
+source: DeepInfer vendor/FlashMLA submodule (DeepInfer 774ce244b87cc0eb8d4b94ab9f5de2ab22049f01)
+license: MIT (see LICENSE)
+modifications: python packaging and tests removed; CJK characters in comments replaced by spaces (repo English-only gate); torch/extension.h and torch/python.h replaced by torch/torch.h so the build needs no Python.h

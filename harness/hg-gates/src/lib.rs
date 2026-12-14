@@ -1,5 +1,6 @@
 //! HardwareGround 3-gate verification library (`hg-gates`).
 
+pub mod anti_drift;
 pub mod gate1;
 pub mod gate2;
 pub mod gate3;
