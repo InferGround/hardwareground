@@ -2,7 +2,7 @@
 
 - **Target Backend**: `b200-pure-source`
 - **Reference Backend**: `cpu-ref`
-- **Broker Job ID**: `20261214-210358-1460`
+- **Broker Job ID**: `20261214-232222-5769`
 - **Overall Verdict**: **PASS**
 
 | Stage | Status | Cosine | Rel L2 | Exact Match | Detail |

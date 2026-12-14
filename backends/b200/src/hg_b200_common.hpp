@@ -77,16 +77,16 @@ int32_t launch_sampling_sample_cuda(const hg_sampling_sample_args_t* args,
                                     void* workspace, size_t workspace_bytes, void* stream);
 
 /* Group A helper CUDA kernels (hg_b200_kernels_a.cu). */
-int32_t launch_moe_pad_expand_cuda(const hg_tensor_t* x, const hg_tensor_t* expert_offsets,
-                                   int64_t num_experts, int64_t mk_align, int64_t m_cap,
-                                   void* x_pad_bf16, int32_t* grouped_layout, int32_t* row_to_orig,
-                                   void* stream);
-int32_t launch_moe_swiglu_cuda(const void* gate_up_bf16, const int32_t* grouped_layout,
-                               int64_t m_cap, int64_t inter, bool interleaved,
-                               float swiglu_limit, void* act_bf16, void* stream);
-int32_t launch_moe_unpad_scatter_cuda(const void* out_pad_bf16, const int32_t* row_to_orig,
-                                      int64_t m_cap, int64_t total_tokens, int64_t hidden,
-                                      hg_tensor_t* out, void* stream);
+int32_t launch_moe_psum_scatter_cuda(const hg_tensor_t* x, const hg_tensor_t* expert_offsets,
+                                     int64_t num_experts, int64_t mk_align,
+                                     void* x_pad_bf16, int32_t* psum_layout, int32_t* orig_to_padded,
+                                     void* stream);
+int32_t launch_moe_swiglu_active_cuda(const void* gate_up_bf16, const int32_t* orig_to_padded,
+                                      int64_t total_tokens, int64_t inter, bool interleaved,
+                                      float swiglu_limit, void* act_bf16, void* stream);
+int32_t launch_moe_unpad_active_cuda(const void* out_pad_bf16, const int32_t* orig_to_padded,
+                                     int64_t total_tokens, int64_t hidden,
+                                     hg_tensor_t* out, void* stream);
 
 int32_t launch_mla_pre_q_norm_rope_cuda(const hg_mla_args_t* args, void* q_out_bf16,
                                         int32_t* padded_indices, int64_t padded_topk,
@@ -95,6 +95,9 @@ int32_t launch_mla_post_conj_rope_cuda(const hg_mla_args_t* args, void* stream);
 
 int32_t launch_indexer_scores_cuda(const hg_indexer_args_t* args,
                                    uint16_t* scores_bf16, int64_t score_stride, void* stream);
+int32_t launch_indexer_relu_reduce_cuda(const hg_indexer_args_t* args,
+                                        const float* dots_f32,
+                                        uint16_t* scores_bf16, int64_t score_stride, void* stream);
 int32_t launch_candidate_chain_cuda(const hg_candidate_chain_args_t* args, void* stream);
 
 /* OP-A3 FlashMLA wrapper (hg_b200_mla.cu). */
@@ -102,8 +105,9 @@ int32_t b200_mla_workspace_impl(const hg_mla_args_t* args, size_t* out_bytes);
 int32_t b200_mla_run_impl(const hg_mla_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
 
 /* OP-A4 DeepSelect wrapper (hg_b200_indexer.cu). */
-int32_t b200_indexer_topk_workspace_impl(const hg_indexer_args_t* args, size_t* out_bytes);
-int32_t b200_indexer_topk_run_impl(const hg_indexer_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+int32_t b200_deepselect_topk_cuda(const hg_indexer_args_t* args,
+                                  uint16_t* scores_buf, int64_t score_stride, bool direct_scores,
+                                  int32_t* out_idx_buf, int64_t out_idx_stride, void* stream);
 int32_t b200_candidate_chain_workspace_impl(const hg_candidate_chain_args_t* args, size_t* out_bytes);
 int32_t b200_candidate_chain_run_impl(const hg_candidate_chain_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
 

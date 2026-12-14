@@ -38,114 +38,132 @@ __device__ __forceinline__ uint16_t a_f32_to_bf16(float v) {
  * OP-A2: MoE Grouped GEMM Padding / SwiGLU / Unpadding Kernels
  * ========================================================================= */
 
-__global__ void moe_fused_pad_expand_kernel(
+__global__ void moe_psum_scatter_kernel(
     const uint16_t* __restrict__ x_bf16,
     int64_t x_s0,
     const int32_t* __restrict__ expert_offsets,
     int64_t off_s0,
     int64_t num_experts,
     int64_t mk_align,
-    int64_t m_cap,
+    int64_t total_tokens,
     int64_t hidden,
     uint16_t* __restrict__ x_pad_bf16,
-    int32_t* __restrict__ grouped_layout,
-    int32_t* __restrict__ row_to_orig) {
-    const int64_t r = blockIdx.x;
-    if (r >= m_cap) return;
+    int32_t* __restrict__ psum_layout,
+    int32_t* __restrict__ orig_to_padded) {
+    /* 1 block per original token -> zero work on unused padding rows.
+     * Block 0 thread 0 also writes psum_layout[0..num_experts-1]. */
+    const int64_t t = blockIdx.x;
+    if (t >= total_tokens) return;
 
-    extern __shared__ int32_t s_meta[];
-    int32_t* s_info = s_meta; /* [0]=group_id, [1]=orig_row */
+    __shared__ int32_t s_padded_row;
 
     if (threadIdx.x == 0) {
         int32_t cur = 0;
-        int32_t gid = -1;
-        int32_t orig = -1;
+        int32_t mapped = -1;
         for (int64_t e = 0; e < num_experts; ++e) {
             const int32_t o0 = expert_offsets[e * off_s0];
             const int32_t o1 = expert_offsets[(e + 1) * off_s0];
             const int32_t cnt = (o1 > o0) ? (o1 - o0) : 0;
-            const int32_t aligned = (cnt > 0)
-                                        ? static_cast<int32_t>(((cnt + mk_align - 1) / mk_align) * mk_align)
-                                        : 0;
-            if (r >= cur && r < cur + aligned) {
-                gid = static_cast<int32_t>(e);
-                const int32_t local_row = static_cast<int32_t>(r) - cur;
-                orig = (local_row < cnt) ? (o0 + local_row) : -1;
-                break;
+            const int32_t end_row = cur + cnt;
+            if (t == 0) {
+                psum_layout[e] = end_row;
             }
-            cur += aligned;
+            if (t >= o0 && t < o1) {
+                mapped = cur + static_cast<int32_t>(t - o0);
+            }
+            if (cnt > 0) {
+                cur = static_cast<int32_t>(((end_row + mk_align - 1) / mk_align) * mk_align);
+            }
         }
-        grouped_layout[r] = gid;
-        row_to_orig[r] = orig;
-        s_info[0] = gid;
-        s_info[1] = orig;
+        orig_to_padded[t] = mapped;
+        s_padded_row = mapped;
     }
     __syncthreads();
 
-    const int32_t gid = s_info[0];
-    if (gid < 0) return;
+    const int32_t dst_row = s_padded_row;
+    if (dst_row < 0) return;
 
-    const int32_t orig = s_info[1];
     const int64_t h8 = hidden >> 3;
-    uint4* dst = reinterpret_cast<uint4*>(x_pad_bf16 + r * hidden);
-    if (orig >= 0) {
-        const uint4* src = reinterpret_cast<const uint4*>(x_bf16 + static_cast<int64_t>(orig) * x_s0);
-        for (int64_t idx = threadIdx.x; idx < h8; idx += blockDim.x) {
-            dst[idx] = src[idx];
-        }
-    } else {
-        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-        for (int64_t idx = threadIdx.x; idx < h8; idx += blockDim.x) {
-            dst[idx] = z;
-        }
+    const uint4* __restrict__ src = reinterpret_cast<const uint4*>(x_bf16 + t * x_s0);
+    uint4* __restrict__ dst = reinterpret_cast<uint4*>(x_pad_bf16 + static_cast<int64_t>(dst_row) * hidden);
+    for (int64_t idx = threadIdx.x; idx < h8; idx += blockDim.x) {
+        dst[idx] = __ldg(src + idx);
     }
 }
 
-__global__ void moe_swiglu_kernel(
+__global__ void moe_swiglu_active_kernel(
     const uint16_t* __restrict__ gate_up,
-    const int32_t* __restrict__ grouped_layout,
-    int64_t m_cap, int64_t inter,
+    const int32_t* __restrict__ orig_to_padded,
+    int64_t total_tokens, int64_t inter,
     bool interleaved,
     float swiglu_limit,
     uint16_t* __restrict__ act_bf16) {
-    const int64_t r = blockIdx.y;
-    if (r >= m_cap) return;
-    if (grouped_layout[r] < 0) return;
+    const int64_t t = blockIdx.x;
+    if (t >= total_tokens) return;
+    const int32_t r = orig_to_padded[t];
+    if (r < 0) return;
 
-    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= inter) return;
+    const uint16_t* __restrict__ row = gate_up + static_cast<int64_t>(r) * (2 * inter);
+    uint16_t* __restrict__ out = act_bf16 + static_cast<int64_t>(r) * inter;
 
-    const int64_t gate_col = interleaved ? ((i >> 3) * 16 + (i & 7)) : i;
-    const int64_t up_col = interleaved ? (gate_col + 8) : (inter + i);
-    const uint16_t* row = gate_up + r * (2 * inter);
-
-    float gv = a_bf16_to_f32(row[gate_col]);
-    float uv = a_bf16_to_f32(row[up_col]);
-    if (swiglu_limit > 0.0f) {
-        gv = fminf(gv, swiglu_limit);
-        uv = fminf(uv, swiglu_limit);
+    if (!interleaved && (inter & 7) == 0) {
+        const int64_t i8 = inter >> 3;
+        const uint4* __restrict__ g4 = reinterpret_cast<const uint4*>(row);
+        const uint4* __restrict__ u4 = reinterpret_cast<const uint4*>(row + inter);
+        uint4* __restrict__ o4 = reinterpret_cast<uint4*>(out);
+        for (int64_t idx = threadIdx.x; idx < i8; idx += blockDim.x) {
+            const uint4 gw = __ldg(g4 + idx);
+            const uint4 uw = __ldg(u4 + idx);
+            const __nv_bfloat16* gb = reinterpret_cast<const __nv_bfloat16*>(&gw);
+            const __nv_bfloat16* ub = reinterpret_cast<const __nv_bfloat16*>(&uw);
+            uint4 ow{};
+            __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(&ow);
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                float gv = __bfloat162float(gb[u]);
+                float uv = __bfloat162float(ub[u]);
+                if (swiglu_limit > 0.0f) {
+                    gv = fminf(gv, swiglu_limit);
+                    uv = fminf(uv, swiglu_limit);
+                }
+                const float silu = gv / (1.0f + expf(-gv));
+                ob[u] = __float2bfloat16_rn(silu * uv);
+            }
+            o4[idx] = ow;
+        }
+        return;
     }
-    const float silu = gv / (1.0f + expf(-gv));
-    act_bf16[r * inter + i] = a_f32_to_bf16(silu * uv);
+
+    for (int64_t i = threadIdx.x; i < inter; i += blockDim.x) {
+        const int64_t gate_col = interleaved ? ((i >> 3) * 16 + (i & 7)) : i;
+        const int64_t up_col = interleaved ? (gate_col + 8) : (inter + i);
+        float gv = a_bf16_to_f32(row[gate_col]);
+        float uv = a_bf16_to_f32(row[up_col]);
+        if (swiglu_limit > 0.0f) {
+            gv = fminf(gv, swiglu_limit);
+            uv = fminf(uv, swiglu_limit);
+        }
+        const float silu = gv / (1.0f + expf(-gv));
+        out[i] = a_f32_to_bf16(silu * uv);
+    }
 }
 
-__global__ void moe_unpad_scatter_kernel(
+__global__ void moe_unpad_active_kernel(
     const uint16_t* __restrict__ out_pad_bf16,
-    const int32_t* __restrict__ row_to_orig,
-    int64_t m_cap, int64_t total_tokens, int64_t hidden,
+    const int32_t* __restrict__ orig_to_padded,
+    int64_t total_tokens, int64_t hidden,
     uint16_t* __restrict__ out_bf16, int64_t out_s0) {
-    const int64_t r = blockIdx.y;
-    if (r >= m_cap) return;
-    const int32_t orig = row_to_orig[r];
-    if (orig < 0 || orig >= total_tokens) return;
+    const int64_t t = blockIdx.x;
+    if (t >= total_tokens) return;
+    const int32_t r = orig_to_padded[t];
+    if (r < 0) return;
 
     const int64_t h8 = hidden >> 3;
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= h8) return;
-
-    const uint4* src = reinterpret_cast<const uint4*>(out_pad_bf16 + r * hidden);
-    uint4* dst = reinterpret_cast<uint4*>(out_bf16 + static_cast<int64_t>(orig) * out_s0);
-    dst[idx] = src[idx];
+    const uint4* __restrict__ src = reinterpret_cast<const uint4*>(out_pad_bf16 + static_cast<int64_t>(r) * hidden);
+    uint4* __restrict__ dst = reinterpret_cast<uint4*>(out_bf16 + t * out_s0);
+    for (int64_t idx = threadIdx.x; idx < h8; idx += blockDim.x) {
+        dst[idx] = __ldg(src + idx);
+    }
 }
 
 /* ========================================================================= *
@@ -462,44 +480,88 @@ __global__ void candidate_chain_simple_kernel(
     selected[r * sel_s0] = keep_t;
 }
 
+__global__ void indexer_relu_reduce_kernel(
+    const float* __restrict__ dots_f32,
+    const uint16_t* __restrict__ w_bf16,
+    const int32_t* __restrict__ starts,
+    const int32_t* __restrict__ ends,
+    uint16_t* __restrict__ scores_bf16,
+    int64_t sq, int64_t nh, int64_t skv,
+    int64_t w_s0, int64_t w_s1,
+    int64_t st_s0, int64_t en_s0,
+    int64_t score_stride,
+    float softmax_scale, float head_scale) {
+    const int64_t row = blockIdx.y;
+    const int64_t kv = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= sq) return;
+
+    extern __shared__ float s_w[];
+    if (threadIdx.x < nh) {
+        const float raw = a_bf16_to_f32(w_bf16[row * w_s0 + threadIdx.x * w_s1]);
+        const float scaled = (raw * softmax_scale) * head_scale;
+        s_w[threadIdx.x] = __bfloat162float(__float2bfloat16_rn(scaled));
+    }
+    __syncthreads();
+
+    if (kv >= score_stride) return;
+    const int32_t st = starts[row * st_s0];
+    const int32_t en = ends[row * en_s0];
+    constexpr uint16_t kNegInfBf16 = 0xff80u;
+    if (kv >= skv || kv < st || kv >= en) {
+        scores_bf16[row * score_stride + kv] = kNegInfBf16;
+        return;
+    }
+
+    const float* __restrict__ base = dots_f32 + row * nh * skv + kv;
+    float acc = 0.0f;
+    #pragma unroll 4
+    for (int64_t h = 0; h < nh; ++h) {
+        const float d = __ldg(base + h * skv);
+        if (d > 0.0f) {
+            acc = fmaf(d, s_w[h], acc);
+        }
+    }
+    scores_bf16[row * score_stride + kv] = a_f32_to_bf16(acc);
+}
+
 }  // namespace
 
-int32_t launch_moe_pad_expand_cuda(const hg_tensor_t* x, const hg_tensor_t* expert_offsets,
-                                   int64_t num_experts, int64_t mk_align, int64_t m_cap,
-                                   void* x_pad_bf16, int32_t* grouped_layout, int32_t* row_to_orig,
-                                   void* stream) {
-    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+int32_t launch_moe_psum_scatter_cuda(const hg_tensor_t* x, const hg_tensor_t* expert_offsets,
+                                     int64_t num_experts, int64_t mk_align,
+                                     void* x_pad_bf16, int32_t* psum_layout, int32_t* orig_to_padded,
+                                     void* stream) {
+    const int64_t total_tokens = x->shape[0];
+    if (total_tokens <= 0) return HG_OK;
     const int64_t hidden = x->shape[1];
-    moe_fused_pad_expand_kernel<<<static_cast<unsigned>(m_cap), 256, 2 * sizeof(int32_t), cs>>>(
+    moe_psum_scatter_kernel<<<static_cast<unsigned>(total_tokens), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const uint16_t*>(x->data), x->stride[0],
         static_cast<const int32_t*>(expert_offsets->data),
         expert_offsets->stride[0],
-        num_experts, mk_align, m_cap, hidden,
-        static_cast<uint16_t*>(x_pad_bf16), grouped_layout, row_to_orig);
+        num_experts, mk_align, total_tokens, hidden,
+        static_cast<uint16_t*>(x_pad_bf16), psum_layout, orig_to_padded);
     HG_CUDA_A_CHECK(cudaGetLastError());
     return HG_OK;
 }
 
-int32_t launch_moe_swiglu_cuda(const void* gate_up_bf16, const int32_t* grouped_layout,
-                               int64_t m_cap, int64_t inter, bool interleaved,
-                               float swiglu_limit, void* act_bf16, void* stream) {
-    const dim3 grid(static_cast<unsigned>((inter + 255) / 256), static_cast<unsigned>(m_cap));
-    moe_swiglu_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+int32_t launch_moe_swiglu_active_cuda(const void* gate_up_bf16, const int32_t* orig_to_padded,
+                                      int64_t total_tokens, int64_t inter, bool interleaved,
+                                      float swiglu_limit, void* act_bf16, void* stream) {
+    if (total_tokens <= 0) return HG_OK;
+    moe_swiglu_active_kernel<<<static_cast<unsigned>(total_tokens), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const uint16_t*>(gate_up_bf16),
-        grouped_layout, m_cap, inter, interleaved, swiglu_limit,
+        orig_to_padded, total_tokens, inter, interleaved, swiglu_limit,
         static_cast<uint16_t*>(act_bf16));
     HG_CUDA_A_CHECK(cudaGetLastError());
     return HG_OK;
 }
 
-int32_t launch_moe_unpad_scatter_cuda(const void* out_pad_bf16, const int32_t* row_to_orig,
-                                      int64_t m_cap, int64_t total_tokens, int64_t hidden,
-                                      hg_tensor_t* out, void* stream) {
-    const int64_t h8 = hidden >> 3;
-    const dim3 grid(static_cast<unsigned>((h8 + 255) / 256), static_cast<unsigned>(m_cap));
-    moe_unpad_scatter_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+int32_t launch_moe_unpad_active_cuda(const void* out_pad_bf16, const int32_t* orig_to_padded,
+                                     int64_t total_tokens, int64_t hidden,
+                                     hg_tensor_t* out, void* stream) {
+    if (total_tokens <= 0) return HG_OK;
+    moe_unpad_active_kernel<<<static_cast<unsigned>(total_tokens), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const uint16_t*>(out_pad_bf16),
-        row_to_orig, m_cap, total_tokens, hidden,
+        orig_to_padded, total_tokens, hidden,
         static_cast<uint16_t*>(out->data), out->stride[0]);
     HG_CUDA_A_CHECK(cudaGetLastError());
     return HG_OK;
@@ -580,6 +642,30 @@ int32_t launch_indexer_scores_cuda(const hg_indexer_args_t* args,
         sq, nh, skv, head_dim,
         args->q->stride[0], args->q->stride[1],
         args->k->stride[0],
+        args->weights->stride[0], args->weights->stride[1],
+        args->cu_seq_len_k_start->stride[0],
+        args->cu_seq_len_k_end->stride[0],
+        score_stride,
+        args->softmax_scale, args->head_scale);
+    HG_CUDA_A_CHECK(cudaGetLastError());
+    return HG_OK;
+}
+
+int32_t launch_indexer_relu_reduce_cuda(const hg_indexer_args_t* args,
+                                        const float* dots_f32,
+                                        uint16_t* scores_bf16, int64_t score_stride, void* stream) {
+    const int64_t sq = args->q->shape[0];
+    const int64_t nh = args->q->shape[1];
+    const int64_t skv = args->k->shape[0];
+    const dim3 grid(static_cast<unsigned>((score_stride + 255) / 256), static_cast<unsigned>(sq));
+    const size_t smem = static_cast<size_t>(nh) * sizeof(float);
+    indexer_relu_reduce_kernel<<<grid, 256, smem, static_cast<cudaStream_t>(stream)>>>(
+        dots_f32,
+        static_cast<const uint16_t*>(args->weights->data),
+        static_cast<const int32_t*>(args->cu_seq_len_k_start->data),
+        static_cast<const int32_t*>(args->cu_seq_len_k_end->data),
+        scores_bf16,
+        sq, nh, skv,
         args->weights->stride[0], args->weights->stride[1],
         args->cu_seq_len_k_start->stride[0],
         args->cu_seq_len_k_end->stride[0],
