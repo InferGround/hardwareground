@@ -294,6 +294,26 @@ static const hg_vtable_t kVendorTemplateVtable = {
     .vision_rope_2d = nullptr,
     .vision_attn_varlen_workspace = nullptr,
     .vision_attn_varlen = nullptr,
+
+    // Phase 2 video model optional slots (OP-C4..C9; NULL = skipped on LLM-only backends)
+    .adaln_modulate_workspace = nullptr,
+    .adaln_modulate = nullptr,
+    .adaln_gate_residual_workspace = nullptr,
+    .adaln_gate_residual = nullptr,
+    .qknorm_rope_3d_workspace = nullptr,
+    .qknorm_rope_3d = nullptr,
+    .dit_attn_varlen_workspace = nullptr,
+    .dit_attn_varlen = nullptr,
+    .ulysses_pack_qkv_workspace = nullptr,
+    .ulysses_pack_qkv = nullptr,
+    .ulysses_a2a_workspace = nullptr,
+    .ulysses_a2a = nullptr,
+    .ulysses_merge_heads_workspace = nullptr,
+    .ulysses_merge_heads = nullptr,
+    .swiglu_quant_workspace = nullptr,
+    .swiglu_quant = nullptr,
+    .temporal_groupnorm_silu_workspace = nullptr,
+    .temporal_groupnorm_silu = nullptr,
 };
 
 }  // namespace hg_vendor

@@ -704,6 +704,20 @@ int32_t launch_rmsnorm_quant_cuda(const hg_rmsnorm_quant_args_t* args, void* str
                 static_cast<uint8_t*>(sf_ptr), static_cast<uint16_t*>(ro_ptr), static_cast<uint16_t*>(yo_ptr),
                 m, d, args->x->stride[0], r_s0, args->y->stride[0], sf_s0, ro_s0, yo_s0,
                 args->eps, args->out_scale);
+        } else if (d == 5376) {
+            rmsnorm_bf16_fp8_g32_vec8_kernel<7, 3><<<grid, 224, 0, cs>>>(
+                static_cast<const uint16_t*>(args->x->data), static_cast<const uint16_t*>(args->w->data),
+                static_cast<const uint16_t*>(res_ptr), static_cast<uint8_t*>(args->y->data),
+                static_cast<uint8_t*>(sf_ptr), static_cast<uint16_t*>(ro_ptr), static_cast<uint16_t*>(yo_ptr),
+                m, d, args->x->stride[0], r_s0, args->y->stride[0], sf_s0, ro_s0, yo_s0,
+                args->eps, args->out_scale);
+        } else if (d == 2048) {
+            rmsnorm_bf16_fp8_g32_vec8_kernel<4, 2><<<grid, 128, 0, cs>>>(
+                static_cast<const uint16_t*>(args->x->data), static_cast<const uint16_t*>(args->w->data),
+                static_cast<const uint16_t*>(res_ptr), static_cast<uint8_t*>(args->y->data),
+                static_cast<uint8_t*>(sf_ptr), static_cast<uint16_t*>(ro_ptr), static_cast<uint16_t*>(yo_ptr),
+                m, d, args->x->stride[0], r_s0, args->y->stride[0], sf_s0, ro_s0, yo_s0,
+                args->eps, args->out_scale);
         } else if (d <= 1280) {
             rmsnorm_bf16_fp8_g32_vec8_kernel<5, 1><<<grid, 160, 0, cs>>>(
                 static_cast<const uint16_t*>(args->x->data), static_cast<const uint16_t*>(args->w->data),

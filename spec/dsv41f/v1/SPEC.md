@@ -108,6 +108,15 @@ Phase 2 slots are appended at the end of `hg_vtable_t` with backward-compatible 
 - **`OP-C3a` (`hg_vision_rope_2d_args_t`)**: NeoX split-half 2D rotary (`interleaved = 0`, pairing `(d, d + half)` for `d in [0, half)`), using `cos_sin[pos, 0..half)` and `[half..dim)`, writing zeros for out-of-bounds positions.
 - **`OP-C3b` (`hg_vision_attn_args_t`)**: Non-causal (`is_causal = 0`) varlen multi-head attention over packed sequences delimited by `cu_seqlens[B + 1]` (`HG_I32`), `q/k/v/out[total_tokens, n_heads, head_dim]` (`HG_BF16`), `softmax_scale = head_dim^(-0.5)`.
 
+### `OP-C4`..`OP-C9` Video Model Extensions (`mxh3/v1`)
+Appended after `OP-C3` in `hg_vtable_t` with backward-compatible zero-padding (see [`../../mxh3/v1/SPEC.md`](../../mxh3/v1/SPEC.md) for full math and shapes):
+- **`OP-C4`**: Multimodal AdaLN-Zero (`adaln_modulate`, `adaln_gate_residual`).
+- **`OP-C5`**: Fused Per-Head QK-RMSNorm + Partial 3D Axial RoPE (`qknorm_rope_3d`).
+- **`OP-C6`**: Bidirectional / Causal Packed Varlen Attention (`dit_attn_varlen`, `D=128/64`, BF16 & per-tensor FP8-E4M3, GQA).
+- **`OP-C7`**: Ulysses Sequence-Parallel QKV Pack, Equal-Split NVLink All-to-All & Head Merge (`ulysses_pack_qkv`, `ulysses_a2a`, `ulysses_merge_heads`).
+- **`OP-C8`**: Dense Fused SwiGLU + Optional MXFP8 `SWIZZLE_32_4_4` Block-32 Quantization (`swiglu_quant`).
+- **`OP-C9`**: Video VAE Temporal-Isolated GroupNorm + Optional SiLU (`temporal_groupnorm_silu`).
+
 ---
 
 ## 4. Three Automated Acceptance Gates (`hg-verify`)

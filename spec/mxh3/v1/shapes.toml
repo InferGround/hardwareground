@@ -1,0 +1,492 @@
+# HardwareGround mxh3/v1 Verification Shape Matrix
+# Derived from MiniMaxAI/MiniMax-H3 (Unified Video+Audio+Text DiT, USP=8, 50 layers, H=5376,
+# 56x128 MHA, FFN=14336 SwiGLU, 3-modality AdaLN-Zero, ViT3D Video VAE Decoder, 3D CNN Video VAE Encoder)
+
+[meta]
+spec = "mxh3/v1"
+model = "MiniMax-H3"
+hidden_size = 5376
+vocab_size = 151936
+num_layers = 50
+num_routed_experts = 0
+num_experts_per_rank = 0
+num_topk = 0
+moe_intermediate = 14336
+head_dim = 128
+rope_dim = 96
+n_heads = 56
+n_kv_heads = 56
+sliding_window = 0
+index_n_heads = 0
+index_head_dim = 0
+index_topk = 0
+hc_mult = 1
+sinkhorn_iters = 0
+rms_norm_eps = 1.0e-5
+hc_eps = 1.0e-6
+
+[gates.accuracy]
+bf16_min_cos = 0.9999
+bf16_max_rel_l2 = 1.0e-2
+fp8_min_cos = 0.999
+fp8_max_rel_l2 = 3.0e-2
+fp4_min_cos = 0.995
+fp4_max_rel_l2 = 8.0e-2
+
+[gates.system]
+max_host_launch_us = 20.0
+warmups = 20
+measure_iters = 100
+graph_replays = 100
+
+[gates.roofline]
+phase1_min_mbu = 0.35
+phase1_min_mfu = 0.50
+phase2_target_mbu = 0.65
+phase2_target_mfu = 0.75
+max_host_gap_ratio = 0.05
+hbm_probe_bytes = 536870912
+
+# ============================================================================
+# OP-A1: Dense GEMM (DiT QKV=21504, Out=5376, FC1=28672, FC2=5376, AdaLN=96768, ViT3D VAE)
+# ============================================================================
+[[op_a1]]
+name = "dit_adaln_m4_96768_parity"
+phase = "denoise"
+regime = "memory"
+profile = "parity"
+m = 4
+n = 2688
+k = 2688
+dtypes = ["bf16", "fp8"]
+
+[[op_a1]]
+name = "dit_qkv_m8_parity"
+phase = "denoise"
+regime = "memory"
+profile = "parity"
+m = 8
+n = 2688
+k = 5376
+dtypes = ["bf16", "fp8"]
+
+[[op_a1]]
+name = "dit_adaln_m4_96768"
+phase = "denoise"
+regime = "memory"
+profile = "roofline"
+m = 4
+n = 96768
+k = 2688
+dtypes = ["bf16", "fp8"]
+
+[[op_a1]]
+name = "dit_qkv_m4720_5s_768p"
+phase = "denoise"
+regime = "compute"
+profile = "roofline"
+m = 4720
+n = 21504
+k = 5376
+dtypes = ["bf16", "fp8"]
+
+[[op_a1]]
+name = "dit_fc1_m4720_5s_768p"
+phase = "denoise"
+regime = "compute"
+profile = "roofline"
+m = 4720
+n = 28672
+k = 5376
+dtypes = ["bf16", "fp8"]
+
+[[op_a1]]
+name = "dit_fc2_m4720_5s_768p"
+phase = "denoise"
+regime = "compute"
+profile = "roofline"
+m = 4720
+n = 5376
+k = 14336
+dtypes = ["bf16", "fp8"]
+
+[[op_a1]]
+name = "vae_vit3d_w1_m7188"
+phase = "vae_decode"
+regime = "compute"
+profile = "roofline"
+m = 7188
+n = 16384
+k = 2048
+dtypes = ["bf16", "fp8"]
+
+[[op_a1]]
+name = "dit_m8192_5376_fpeak"
+phase = "denoise"
+regime = "compute"
+profile = "roofline"
+m = 8192
+n = 5376
+k = 5376
+dtypes = ["bf16", "fp8"]
+is_fpeak_probe = true
+
+# ============================================================================
+# OP-B1: RMSNorm + Dynamic Block Quantization (DiT D=5376 & ViT3D VAE D=2048)
+# ============================================================================
+[[op_b1]]
+name = "rmsnorm_m32_d5376_fp8"
+phase = "denoise"
+regime = "memory"
+profile = "parity"
+m = 32
+d = 5376
+group_size = 32
+do_quant = true
+has_residual = false
+
+[[op_b1]]
+name = "rmsnorm_m4720_d5376_fp8"
+phase = "denoise"
+regime = "memory"
+profile = "roofline"
+m = 4720
+d = 5376
+group_size = 32
+do_quant = true
+has_residual = false
+
+[[op_b1]]
+name = "rmsnorm_m7188_d2048_fp8"
+phase = "vae_decode"
+regime = "memory"
+profile = "roofline"
+m = 7188
+d = 2048
+group_size = 32
+do_quant = true
+has_residual = true
+
+# ============================================================================
+# OP-C4: Multimodal AdaLN-Zero (Fused RMSNorm + Indexed Scale/Shift & Gate-Residual)
+# ============================================================================
+[[op_c4]]
+name = "adaln_dit_m32_d5376_parity"
+phase = "denoise"
+regime = "memory"
+profile = "parity"
+rows = 32
+hidden = 5376
+num_mod_rows = 12
+do_rmsnorm = true
+
+[[op_c4]]
+name = "adaln_final_m32_d5376_parity"
+phase = "denoise"
+regime = "memory"
+profile = "parity"
+rows = 32
+hidden = 5376
+num_mod_rows = 4
+do_rmsnorm = false
+
+[[op_c4]]
+name = "adaln_dit_m4720_d5376_5s"
+phase = "denoise"
+regime = "memory"
+profile = "roofline"
+rows = 4720
+hidden = 5376
+num_mod_rows = 12
+do_rmsnorm = true
+
+[[op_c4]]
+name = "adaln_dit_m14704_d5376_15s"
+phase = "denoise"
+regime = "memory"
+profile = "roofline"
+rows = 14704
+hidden = 5376
+num_mod_rows = 12
+do_rmsnorm = true
+
+# ============================================================================
+# OP-C5: Fused Per-Head QK-RMSNorm + Partial 3D Axial RoPE (DiT 128/96 & VAE 64/48)
+# ============================================================================
+[[op_c5]]
+name = "qknorm_rope3d_dit_t16_parity"
+phase = "denoise"
+regime = "memory"
+profile = "parity"
+tokens = 16
+n_heads_q = 8
+n_heads_kv = 8
+head_dim = 128
+rot_dim = 96
+
+[[op_c5]]
+name = "qknorm_rope3d_vae_t16_parity"
+phase = "vae_decode"
+regime = "memory"
+profile = "parity"
+tokens = 16
+n_heads_q = 8
+n_heads_kv = 8
+head_dim = 64
+rot_dim = 48
+
+[[op_c5]]
+name = "qknorm_rope3d_dit_t4720_h56"
+phase = "denoise"
+regime = "memory"
+profile = "roofline"
+tokens = 4720
+n_heads_q = 56
+n_heads_kv = 56
+head_dim = 128
+rot_dim = 96
+
+[[op_c5]]
+name = "qknorm_rope3d_vae_t7188_h32"
+phase = "vae_decode"
+regime = "memory"
+profile = "roofline"
+tokens = 7188
+n_heads_q = 32
+n_heads_kv = 32
+head_dim = 64
+rot_dim = 48
+
+# ============================================================================
+# OP-C6: Bidirectional / Causal Packed Varlen Attention (DiT D=128 BF16/FP8, VAE D=64, Qwen3-VL GQA)
+# ============================================================================
+[[op_c6]]
+name = "dit_attn_s128_h7_d128_bf16_parity"
+phase = "denoise"
+regime = "compute"
+profile = "parity"
+batch = 2
+seq_len = 96
+n_heads_q = 7
+n_heads_kv = 7
+head_dim = 128
+is_causal = false
+is_fp8 = false
+
+[[op_c6]]
+name = "dit_attn_s128_h7_d128_fp8_parity"
+phase = "denoise"
+regime = "compute"
+profile = "parity"
+batch = 1
+seq_len = 128
+n_heads_q = 7
+n_heads_kv = 7
+head_dim = 128
+is_causal = false
+is_fp8 = true
+
+[[op_c6]]
+name = "qwen3vl_gqa_s128_h8_1_causal_parity"
+phase = "text_encode"
+regime = "compute"
+profile = "parity"
+batch = 1
+seq_len = 128
+n_heads_q = 8
+n_heads_kv = 1
+head_dim = 128
+is_causal = true
+is_fp8 = false
+
+[[op_c6]]
+name = "vae_vit3d_attn_b2_s96_h8_d64_parity"
+phase = "vae_decode"
+regime = "compute"
+profile = "parity"
+batch = 2
+seq_len = 96
+n_heads_q = 8
+n_heads_kv = 8
+head_dim = 64
+is_causal = false
+is_fp8 = false
+
+[[op_c6]]
+name = "dit_attn_s5056_h7_d128_bf16_4s"
+phase = "denoise"
+regime = "compute"
+profile = "roofline"
+batch = 1
+seq_len = 5056
+n_heads_q = 7
+n_heads_kv = 7
+head_dim = 128
+is_causal = false
+is_fp8 = false
+
+[[op_c6]]
+name = "dit_attn_s37760_h7_d128_bf16_5s"
+phase = "denoise"
+regime = "compute"
+profile = "roofline"
+batch = 1
+seq_len = 37760
+n_heads_q = 7
+n_heads_kv = 7
+head_dim = 128
+is_causal = false
+is_fp8 = false
+
+[[op_c6]]
+name = "dit_attn_s37760_h7_d128_fp8_5s"
+phase = "denoise"
+regime = "compute"
+profile = "roofline"
+batch = 1
+seq_len = 37760
+n_heads_q = 7
+n_heads_kv = 7
+head_dim = 128
+is_causal = false
+is_fp8 = true
+
+[[op_c6]]
+name = "vae_vit3d_attn_b4_s1797_h32_d64"
+phase = "vae_decode"
+regime = "compute"
+profile = "roofline"
+batch = 4
+seq_len = 1797
+n_heads_q = 32
+n_heads_kv = 32
+head_dim = 64
+is_causal = false
+is_fp8 = false
+
+# ============================================================================
+# OP-C7: Ulysses SP Pack QKV, NVLink P2P All-to-All & Head Merge (USP=8, 56x128)
+# ============================================================================
+[[op_c7]]
+name = "ulysses_r16_h56_w8_parity"
+phase = "denoise"
+regime = "memory"
+profile = "parity"
+local_rows = 16
+n_heads = 56
+head_dim = 128
+world_size = 8
+
+[[op_c7]]
+name = "ulysses_r4720_h56_w8_5s"
+phase = "denoise"
+regime = "memory"
+profile = "roofline"
+local_rows = 4720
+n_heads = 56
+head_dim = 128
+world_size = 8
+
+# ============================================================================
+# OP-C8: Dense Fused SwiGLU + Optional MXFP8 SWIZZLE_32_4_4 Quantization
+# ============================================================================
+[[op_c8]]
+name = "swiglu_m32_ffn14336_bf16_parity"
+phase = "denoise"
+regime = "memory"
+profile = "parity"
+rows = 32
+ffn_dim = 14336
+do_quant = false
+swizzle_32_4_4 = false
+
+[[op_c8]]
+name = "swiglu_m32_ffn14336_mxfp8_swizzle_parity"
+phase = "denoise"
+regime = "memory"
+profile = "parity"
+rows = 32
+ffn_dim = 14336
+do_quant = true
+swizzle_32_4_4 = true
+
+[[op_c8]]
+name = "swiglu_m4720_ffn14336_bf16_5s"
+phase = "denoise"
+regime = "memory"
+profile = "roofline"
+rows = 4720
+ffn_dim = 14336
+do_quant = false
+swizzle_32_4_4 = false
+
+[[op_c8]]
+name = "swiglu_m4720_ffn14336_mxfp8_5s"
+phase = "denoise"
+regime = "memory"
+profile = "roofline"
+rows = 4720
+ffn_dim = 14336
+do_quant = true
+swizzle_32_4_4 = true
+
+[[op_c8]]
+name = "swiglu_vae_m7188_ffn8192_bf16"
+phase = "vae_decode"
+regime = "memory"
+profile = "roofline"
+rows = 7188
+ffn_dim = 8192
+do_quant = false
+swizzle_32_4_4 = false
+
+# ============================================================================
+# OP-C9: Video VAE Encoder Temporal-Isolated GroupNorm (G=32, eps=1e-6) + SiLU
+# ============================================================================
+[[op_c9]]
+name = "tgn_t2_c128_s256_f32_parity"
+phase = "vae_encode"
+regime = "memory"
+profile = "parity"
+frames = 2
+channels = 128
+spatial = 256
+num_groups = 32
+is_bf16 = false
+do_silu = true
+
+[[op_c9]]
+name = "tgn_t2_c128_s256_bf16_parity"
+phase = "vae_encode"
+regime = "memory"
+profile = "parity"
+frames = 2
+channels = 128
+spatial = 256
+num_groups = 32
+is_bf16 = true
+do_silu = true
+
+[[op_c9]]
+name = "tgn_t17_c256_s4096_f32_vae_enc"
+phase = "vae_encode"
+regime = "memory"
+profile = "roofline"
+frames = 17
+channels = 256
+spatial = 4096
+num_groups = 32
+is_bf16 = false
+do_silu = true
+
+[[op_c9]]
+name = "tgn_t5_c512_s1024_f32_vae_enc"
+phase = "vae_encode"
+regime = "memory"
+profile = "roofline"
+frames = 5
+channels = 512
+spatial = 1024
+num_groups = 32
+is_bf16 = false
+do_silu = true

@@ -3,7 +3,7 @@
 use anyhow::Result;
 use clap::Parser;
 use hg_gates::ops_data::OpId;
-use hg_gates::{run_ep_worker, run_verification, GateMode, VerifyConfig};
+use hg_gates::{run_ep_worker, run_ulysses_worker, run_verification, GateMode, VerifyConfig};
 use std::path::PathBuf;
 use std::process;
 
@@ -46,6 +46,8 @@ struct Args {
     #[arg(long, hide = true)]
     ep_worker: bool,
     #[arg(long, hide = true)]
+    ulysses_worker: bool,
+    #[arg(long, hide = true)]
     ep_dir: Option<String>,
     #[arg(long, hide = true)]
     ep_tag: Option<String>,
@@ -61,6 +63,11 @@ fn main() -> Result<()> {
         let dir = args.ep_dir.as_deref().unwrap_or("/tmp");
         let tag = args.ep_tag.as_deref().unwrap_or("ep");
         return run_ep_worker(&args.backend, dir, tag, args.ep_rank, args.ep_ranks);
+    }
+    if args.ulysses_worker {
+        let dir = args.ep_dir.as_deref().unwrap_or("/tmp");
+        let tag = args.ep_tag.as_deref().unwrap_or("ul");
+        return run_ulysses_worker(&args.backend, dir, tag, args.ep_rank, args.ep_ranks);
     }
 
     if args.anti_drift {

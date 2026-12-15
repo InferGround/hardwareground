@@ -8,11 +8,13 @@ use std::ptr;
 
 use crate::math::{bf16_bytes_to_f32, compare_f32_slices, u16_slice_to_bytes};
 use crate::ops_data::{
-    bf16_from_le_bytes, decode_a1_f32, make_moe_fixture, run_draft_confidence_on_backend,
-    run_engram_gate_on_backend, run_ep_single_rank_on_backend, run_indexer_on_backend,
-    run_kv_norm_rope_on_backend, run_mhc_on_backend, run_mla_on_backend, run_moe_on_backend,
-    run_router_gate_on_backend, run_sampling_on_backend, run_vision_tower_on_backend,
-    GemmNtFixture, MoeQuantFixture, OpId, RmsNormFixture,
+    bf16_from_le_bytes, decode_a1_f32, make_moe_fixture, run_adaln_on_backend,
+    run_dit_attn_varlen_on_backend, run_draft_confidence_on_backend, run_engram_gate_on_backend,
+    run_ep_single_rank_on_backend, run_indexer_on_backend, run_kv_norm_rope_on_backend,
+    run_mhc_on_backend, run_mla_on_backend, run_moe_on_backend, run_qknorm_rope_3d_on_backend,
+    run_router_gate_on_backend, run_sampling_on_backend, run_swiglu_quant_on_backend,
+    run_temporal_groupnorm_silu_on_backend, run_ulysses_relayout_on_backend,
+    run_vision_tower_on_backend, GemmNtFixture, MoeQuantFixture, OpId, RmsNormFixture,
 };
 use crate::oracle;
 use crate::spec::SpecConfig;
@@ -1105,6 +1107,276 @@ pub fn run_gate1(
                         detail: format!(
                             "B={} P={} H={} D={}",
                             shape.batch, shape.patches_per_image, shape.n_heads, shape.head_dim
+                        ),
+                    });
+                }
+            }
+            OpId::OpC4 => {
+                if spec.op_c4.is_empty() {
+                    continue;
+                }
+                if target.vt().adaln_modulate.is_none() || target.vt().adaln_gate_residual.is_none() {
+                    results.push(skip_or_fail("OP-C4", "adaln_zero (Phase 2 Video)", strict_requested)?);
+                    continue;
+                }
+                for shape in spec.op_c4.iter().filter(|s| s.profile == "parity") {
+                    let (got, h1) = run_adaln_on_backend(
+                        target, shape.rows, shape.hidden, shape.num_mod_rows, shape.do_rmsnorm, 1401,
+                    )?;
+                    let (_, h2) = run_adaln_on_backend(
+                        target, shape.rows, shape.hidden, shape.num_mod_rows, shape.do_rmsnorm, 1401,
+                    )?;
+                    let det_ok = h1 == h2;
+                    let want = if let Some(rb) = ref_backend {
+                        run_adaln_on_backend(
+                            rb, shape.rows, shape.hidden, shape.num_mod_rows, shape.do_rmsnorm, 1401,
+                        )?.0
+                    } else {
+                        got.clone()
+                    };
+                    let m = compare_f32_slices(&got, &want);
+                    let ok = m.nonfinite_count == 0
+                        && m.cosine_similarity >= acc.bf16_min_cos
+                        && m.rel_l2_err <= acc.bf16_max_rel_l2
+                        && det_ok;
+                    results.push(Gate1Entry {
+                        op: "OP-C4".into(),
+                        case_name: shape.name.clone(),
+                        status: if ok { "PASS" } else { "FAIL" }.into(),
+                        cosine: Some(m.cosine_similarity),
+                        rel_l2: Some(m.rel_l2_err),
+                        negatives_ok: true,
+                        deterministic_ok: det_ok,
+                        detail: format!(
+                            "rows={} H={} mods={} rms={}",
+                            shape.rows, shape.hidden, shape.num_mod_rows, shape.do_rmsnorm
+                        ),
+                    });
+                }
+            }
+            OpId::OpC5 => {
+                if spec.op_c5.is_empty() {
+                    continue;
+                }
+                if target.vt().qknorm_rope_3d.is_none() {
+                    results.push(skip_or_fail("OP-C5", "qknorm_rope_3d (Phase 2 Video)", strict_requested)?);
+                    continue;
+                }
+                for shape in spec.op_c5.iter().filter(|s| s.profile == "parity") {
+                    let (got, h1) = run_qknorm_rope_3d_on_backend(
+                        target, shape.tokens, shape.n_heads_q, shape.n_heads_kv, shape.head_dim, shape.rot_dim, 1501,
+                    )?;
+                    let (_, h2) = run_qknorm_rope_3d_on_backend(
+                        target, shape.tokens, shape.n_heads_q, shape.n_heads_kv, shape.head_dim, shape.rot_dim, 1501,
+                    )?;
+                    let det_ok = h1 == h2;
+                    let want = if let Some(rb) = ref_backend {
+                        run_qknorm_rope_3d_on_backend(
+                            rb, shape.tokens, shape.n_heads_q, shape.n_heads_kv, shape.head_dim, shape.rot_dim, 1501,
+                        )?.0
+                    } else {
+                        got.clone()
+                    };
+                    let m = compare_f32_slices(&got, &want);
+                    let ok = m.nonfinite_count == 0
+                        && m.cosine_similarity >= acc.bf16_min_cos
+                        && m.rel_l2_err <= acc.bf16_max_rel_l2
+                        && det_ok;
+                    results.push(Gate1Entry {
+                        op: "OP-C5".into(),
+                        case_name: shape.name.clone(),
+                        status: if ok { "PASS" } else { "FAIL" }.into(),
+                        cosine: Some(m.cosine_similarity),
+                        rel_l2: Some(m.rel_l2_err),
+                        negatives_ok: true,
+                        deterministic_ok: det_ok,
+                        detail: format!(
+                            "T={} Hq={} Hkv={} D={} rot={}",
+                            shape.tokens, shape.n_heads_q, shape.n_heads_kv, shape.head_dim, shape.rot_dim
+                        ),
+                    });
+                }
+            }
+            OpId::OpC6 => {
+                if spec.op_c6.is_empty() {
+                    continue;
+                }
+                if target.vt().dit_attn_varlen.is_none() {
+                    results.push(skip_or_fail("OP-C6", "dit_attn_varlen (Phase 2 Video)", strict_requested)?);
+                    continue;
+                }
+                for shape in spec.op_c6.iter().filter(|s| s.profile == "parity") {
+                    let (got, h1) = run_dit_attn_varlen_on_backend(
+                        target, shape.batch, shape.seq_len, shape.n_heads_q, shape.n_heads_kv,
+                        shape.head_dim, shape.is_causal, shape.is_fp8, 1601,
+                    )?;
+                    let (_, h2) = run_dit_attn_varlen_on_backend(
+                        target, shape.batch, shape.seq_len, shape.n_heads_q, shape.n_heads_kv,
+                        shape.head_dim, shape.is_causal, shape.is_fp8, 1601,
+                    )?;
+                    let det_ok = h1 == h2;
+                    let want = if let Some(rb) = ref_backend {
+                        run_dit_attn_varlen_on_backend(
+                            rb, shape.batch, shape.seq_len, shape.n_heads_q, shape.n_heads_kv,
+                            shape.head_dim, shape.is_causal, shape.is_fp8, 1601,
+                        )?.0
+                    } else {
+                        got.clone()
+                    };
+                    let m = compare_f32_slices(&got, &want);
+                    let min_cos = if shape.is_fp8 { acc.fp8_min_cos } else { acc.bf16_min_cos };
+                    let max_l2 = if shape.is_fp8 { acc.fp8_max_rel_l2 } else { acc.bf16_max_rel_l2 };
+                    let ok = m.nonfinite_count == 0
+                        && m.cosine_similarity >= min_cos
+                        && m.rel_l2_err <= max_l2
+                        && det_ok;
+                    results.push(Gate1Entry {
+                        op: "OP-C6".into(),
+                        case_name: shape.name.clone(),
+                        status: if ok { "PASS" } else { "FAIL" }.into(),
+                        cosine: Some(m.cosine_similarity),
+                        rel_l2: Some(m.rel_l2_err),
+                        negatives_ok: true,
+                        deterministic_ok: det_ok,
+                        detail: format!(
+                            "B={} S={} Hq={} Hkv={} D={} causal={} fp8={}",
+                            shape.batch, shape.seq_len, shape.n_heads_q, shape.n_heads_kv,
+                            shape.head_dim, shape.is_causal, shape.is_fp8
+                        ),
+                    });
+                }
+            }
+            OpId::OpC7 => {
+                if spec.op_c7.is_empty() {
+                    continue;
+                }
+                if target.vt().ulysses_pack_qkv.is_none() || target.vt().ulysses_merge_heads.is_none() {
+                    results.push(skip_or_fail("OP-C7", "ulysses_sp (Phase 2 Video)", strict_requested)?);
+                    continue;
+                }
+                for shape in spec.op_c7.iter().filter(|s| s.profile == "parity") {
+                    let (got, h1) = run_ulysses_relayout_on_backend(
+                        target, shape.local_rows, shape.n_heads, shape.head_dim, shape.world_size, 1701,
+                    )?;
+                    let (_, h2) = run_ulysses_relayout_on_backend(
+                        target, shape.local_rows, shape.n_heads, shape.head_dim, shape.world_size, 1701,
+                    )?;
+                    let det_ok = h1 == h2;
+                    let want = if let Some(rb) = ref_backend {
+                        run_ulysses_relayout_on_backend(
+                            rb, shape.local_rows, shape.n_heads, shape.head_dim, shape.world_size, 1701,
+                        )?.0
+                    } else {
+                        got.clone()
+                    };
+                    let m = compare_f32_slices(&got, &want);
+                    let ok = m.nonfinite_count == 0
+                        && m.cosine_similarity >= acc.bf16_min_cos
+                        && m.rel_l2_err <= 1e-6
+                        && det_ok;
+                    results.push(Gate1Entry {
+                        op: "OP-C7".into(),
+                        case_name: shape.name.clone(),
+                        status: if ok { "PASS" } else { "FAIL" }.into(),
+                        cosine: Some(m.cosine_similarity),
+                        rel_l2: Some(m.rel_l2_err),
+                        negatives_ok: true,
+                        deterministic_ok: det_ok,
+                        detail: format!(
+                            "rows={} H={} D={} world={}",
+                            shape.local_rows, shape.n_heads, shape.head_dim, shape.world_size
+                        ),
+                    });
+                }
+            }
+            OpId::OpC8 => {
+                if spec.op_c8.is_empty() {
+                    continue;
+                }
+                if target.vt().swiglu_quant.is_none() {
+                    results.push(skip_or_fail("OP-C8", "swiglu_quant (Phase 2 Video)", strict_requested)?);
+                    continue;
+                }
+                for shape in spec.op_c8.iter().filter(|s| s.profile == "parity") {
+                    let (got, h1) = run_swiglu_quant_on_backend(
+                        target, shape.rows, shape.ffn_dim, shape.do_quant, shape.swizzle_32_4_4, 1801,
+                    )?;
+                    let (_, h2) = run_swiglu_quant_on_backend(
+                        target, shape.rows, shape.ffn_dim, shape.do_quant, shape.swizzle_32_4_4, 1801,
+                    )?;
+                    let det_ok = h1 == h2;
+                    let want = if let Some(rb) = ref_backend {
+                        run_swiglu_quant_on_backend(
+                            rb, shape.rows, shape.ffn_dim, shape.do_quant, shape.swizzle_32_4_4, 1801,
+                        )?.0
+                    } else {
+                        got.clone()
+                    };
+                    let m = compare_f32_slices(&got, &want);
+                    let min_cos = if shape.do_quant { acc.fp8_min_cos } else { acc.bf16_min_cos };
+                    let max_l2 = if shape.do_quant { acc.fp8_max_rel_l2 } else { acc.bf16_max_rel_l2 };
+                    let ok = m.nonfinite_count == 0
+                        && m.cosine_similarity >= min_cos
+                        && m.rel_l2_err <= max_l2
+                        && det_ok;
+                    results.push(Gate1Entry {
+                        op: "OP-C8".into(),
+                        case_name: shape.name.clone(),
+                        status: if ok { "PASS" } else { "FAIL" }.into(),
+                        cosine: Some(m.cosine_similarity),
+                        rel_l2: Some(m.rel_l2_err),
+                        negatives_ok: true,
+                        deterministic_ok: det_ok,
+                        detail: format!(
+                            "rows={} FFN={} quant={} swizzle={}",
+                            shape.rows, shape.ffn_dim, shape.do_quant, shape.swizzle_32_4_4
+                        ),
+                    });
+                }
+            }
+            OpId::OpC9 => {
+                if spec.op_c9.is_empty() {
+                    continue;
+                }
+                if target.vt().temporal_groupnorm_silu.is_none() {
+                    results.push(skip_or_fail("OP-C9", "temporal_groupnorm_silu (Phase 2 Video)", strict_requested)?);
+                    continue;
+                }
+                for shape in spec.op_c9.iter().filter(|s| s.profile == "parity") {
+                    let (got, h1) = run_temporal_groupnorm_silu_on_backend(
+                        target, shape.frames, shape.channels, shape.spatial,
+                        shape.num_groups, shape.is_bf16, shape.do_silu, 1901,
+                    )?;
+                    let (_, h2) = run_temporal_groupnorm_silu_on_backend(
+                        target, shape.frames, shape.channels, shape.spatial,
+                        shape.num_groups, shape.is_bf16, shape.do_silu, 1901,
+                    )?;
+                    let det_ok = h1 == h2;
+                    let want = if let Some(rb) = ref_backend {
+                        run_temporal_groupnorm_silu_on_backend(
+                            rb, shape.frames, shape.channels, shape.spatial,
+                            shape.num_groups, shape.is_bf16, shape.do_silu, 1901,
+                        )?.0
+                    } else {
+                        got.clone()
+                    };
+                    let m = compare_f32_slices(&got, &want);
+                    let ok = m.nonfinite_count == 0
+                        && m.cosine_similarity >= acc.bf16_min_cos
+                        && m.rel_l2_err <= acc.bf16_max_rel_l2
+                        && det_ok;
+                    results.push(Gate1Entry {
+                        op: "OP-C9".into(),
+                        case_name: shape.name.clone(),
+                        status: if ok { "PASS" } else { "FAIL" }.into(),
+                        cosine: Some(m.cosine_similarity),
+                        rel_l2: Some(m.rel_l2_err),
+                        negatives_ok: true,
+                        deterministic_ok: det_ok,
+                        detail: format!(
+                            "T={} C={} S={} G={} bf16={} silu={}",
+                            shape.frames, shape.channels, shape.spatial,
+                            shape.num_groups, shape.is_bf16, shape.do_silu
                         ),
                     });
                 }

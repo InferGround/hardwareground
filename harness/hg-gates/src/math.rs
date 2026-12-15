@@ -40,6 +40,10 @@ impl Rng {
     pub fn next_e4m3_bounded(&mut self, lo: f32, hi: f32) -> u8 {
         f32_to_fp8_e4m3(self.next_f32(lo, hi))
     }
+
+    pub fn next_fp8_e4m3(&mut self) -> u8 {
+        self.next_e4m3_bounded(-2.0, 2.0)
+    }
 }
 
 #[inline]

@@ -34,6 +34,18 @@ pub struct SpecConfig {
     pub op_c2: Vec<OpC2Shape>,
     #[serde(default)]
     pub op_c3: Vec<OpC3Shape>,
+    #[serde(default)]
+    pub op_c4: Vec<OpC4Shape>,
+    #[serde(default)]
+    pub op_c5: Vec<OpC5Shape>,
+    #[serde(default)]
+    pub op_c6: Vec<OpC6Shape>,
+    #[serde(default)]
+    pub op_c7: Vec<OpC7Shape>,
+    #[serde(default)]
+    pub op_c8: Vec<OpC8Shape>,
+    #[serde(default)]
+    pub op_c9: Vec<OpC9Shape>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -269,6 +281,94 @@ pub struct OpC3Shape {
     pub patches_per_image: i64,
     pub n_heads: i64,
     pub head_dim: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpC4Shape {
+    pub name: String,
+    pub phase: String,
+    pub regime: String,
+    pub profile: String,
+    pub rows: i64,
+    pub hidden: i64,
+    pub num_mod_rows: i64,
+    pub do_rmsnorm: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpC5Shape {
+    pub name: String,
+    pub phase: String,
+    pub regime: String,
+    pub profile: String,
+    pub tokens: i64,
+    pub n_heads_q: i64,
+    pub n_heads_kv: i64,
+    pub head_dim: i64,
+    pub rot_dim: i32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpC6Shape {
+    pub name: String,
+    pub phase: String,
+    pub regime: String,
+    pub profile: String,
+    pub batch: i64,
+    pub seq_len: i64,
+    pub n_heads_q: i64,
+    pub n_heads_kv: i64,
+    pub head_dim: i64,
+    #[serde(default)]
+    pub is_causal: bool,
+    #[serde(default)]
+    pub is_fp8: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpC7Shape {
+    pub name: String,
+    pub phase: String,
+    pub regime: String,
+    pub profile: String,
+    pub local_rows: i64,
+    pub n_heads: i64,
+    pub head_dim: i64,
+    pub world_size: i32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpC8Shape {
+    pub name: String,
+    pub phase: String,
+    pub regime: String,
+    pub profile: String,
+    pub rows: i64,
+    pub ffn_dim: i64,
+    #[serde(default)]
+    pub do_quant: bool,
+    #[serde(default)]
+    pub swizzle_32_4_4: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpC9Shape {
+    pub name: String,
+    pub phase: String,
+    pub regime: String,
+    pub profile: String,
+    pub frames: i64,
+    pub channels: i64,
+    pub spatial: i64,
+    pub num_groups: i32,
+    #[serde(default)]
+    pub is_bf16: bool,
+    #[serde(default = "default_true")]
+    pub do_silu: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl SpecConfig {

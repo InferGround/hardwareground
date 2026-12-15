@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use crate::gate1::Gate1Entry;
 use crate::gate2::Gate2Entry;
 use crate::gate3::Gate3Report;
+pub use ops_data::run_ulysses_worker;
 use crate::ops_data::{run_ep_single_rank_on_backend, OpId};
 use crate::spec::SpecConfig;
 

@@ -80,11 +80,20 @@ size_t compute_sampling_sample_workspace(const hg_sampling_sample_args_t* args);
 int32_t launch_sampling_sample_cuda(const hg_sampling_sample_args_t* args,
                                     void* workspace, size_t workspace_bytes, void* stream);
 
-/* Group C: Phase 2 Extension CUDA kernels (hg_b200_kernels_c.cu). */
+/* Group C: Phase 2 Extension CUDA kernels (hg_b200_kernels_c.cu & hg_b200_kernels_video.cu). */
 int32_t launch_engram_gate_cuda(const hg_engram_gate_args_t* args, void* stream);
 int32_t launch_draft_confidence_cuda(const hg_draft_confidence_args_t* args, void* stream);
 int32_t launch_vision_rope_2d_cuda(const hg_vision_rope_2d_args_t* args, void* stream);
 int32_t launch_vision_attn_varlen_cuda(const hg_vision_attn_args_t* args, void* stream);
+
+int32_t launch_adaln_modulate_cuda(const hg_adaln_modulate_args_t* args, void* stream);
+int32_t launch_adaln_gate_residual_cuda(const hg_adaln_gate_residual_args_t* args, void* stream);
+int32_t launch_qknorm_rope_3d_cuda(const hg_qknorm_rope_3d_args_t* args, void* stream);
+int32_t launch_dit_attn_varlen_cuda(const hg_dit_attn_varlen_args_t* args, void* stream);
+int32_t launch_ulysses_pack_qkv_cuda(const hg_ulysses_pack_qkv_args_t* args, void* stream);
+int32_t launch_ulysses_merge_heads_cuda(const hg_ulysses_merge_heads_args_t* args, void* stream);
+int32_t launch_swiglu_quant_cuda(const hg_swiglu_quant_args_t* args, void* stream);
+int32_t launch_temporal_groupnorm_silu_cuda(const hg_temporal_groupnorm_silu_args_t* args, void* stream);
 
 /* Group A helper CUDA kernels (hg_b200_kernels_a.cu). */
 int32_t launch_moe_psum_scatter_cuda(const hg_tensor_t* x, const hg_tensor_t* expert_offsets,
@@ -146,6 +155,9 @@ int32_t b200_ep_combine(hg_ep_handle_t handle, const hg_tensor_t* expert_out,
                         const hg_tensor_t* topk_idx, const hg_tensor_t* topk_weights,
                         const hg_tensor_t* bias, hg_tensor_t* out_tokens,
                         void* workspace, size_t workspace_bytes, void* stream);
+int32_t b200_ulysses_a2a_workspace(const hg_ulysses_a2a_args_t* args, size_t* out_bytes);
+int32_t b200_ulysses_a2a(const hg_ulysses_a2a_args_t* args,
+                         void* workspace, size_t workspace_bytes, void* stream);
 
 /* Runtime vtable functions implemented in hg_b200_rt.cu. */
 int32_t b200_query_caps(hg_caps_t* out);

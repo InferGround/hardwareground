@@ -1139,6 +1139,357 @@ fn check_vision_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) ->
     })
 }
 
+fn check_adaln_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -> Result<Gate2Entry> {
+    let label = "OP-C4_sys";
+    let Some(mod_ws) = backend.vt().adaln_modulate_workspace else {
+        return Ok(skipped_entry(label, "adaln_modulate_workspace is NULL (Phase 2 Video)"));
+    };
+    let Some(mod_fn) = backend.vt().adaln_modulate else {
+        return Ok(skipped_entry(label, "adaln_modulate is NULL (Phase 2 Video)"));
+    };
+    let Some(gate_fn) = backend.vt().adaln_gate_residual else {
+        return Ok(skipped_entry(label, "adaln_gate_residual is NULL (Phase 2 Video)"));
+    };
+    let (rows, h, nm) = if backend.caps.is_reference_cpu != 0 {
+        (8i64, 512i64, 3i64)
+    } else {
+        (632i64, 5376i64, 12i64)
+    };
+    let mut rng = Rng::new(7401);
+    let xb = u16_slice_to_bytes(&(0..(rows * h) as usize).map(|_| rng.next_bf16(-1.0, 1.0)).collect::<Vec<_>>());
+    let wb = u16_slice_to_bytes(&(0..h as usize).map(|_| rng.next_bf16(0.5, 1.5)).collect::<Vec<_>>());
+    let mb = u16_slice_to_bytes(&(0..(nm * 6 * h) as usize).map(|_| rng.next_bf16(-0.5, 0.5)).collect::<Vec<_>>());
+    let ob = u16_slice_to_bytes(&(0..(rows * h) as usize).map(|_| rng.next_bf16(-0.8, 0.8)).collect::<Vec<_>>());
+    let idx: Vec<i32> = (0..rows).map(|r| (r % nm) as i32).collect();
+    let ib = i32_slice_to_bytes(&idx);
+
+    let stream = backend.stream_create()?;
+    let x_buf = backend.malloc(xb.len())?;
+    let w_buf = backend.malloc(wb.len())?;
+    let m_buf = backend.malloc(mb.len())?;
+    let oth_buf = backend.malloc(ob.len())?;
+    let i_buf = backend.malloc(ib.len())?;
+    let mid_buf = backend.malloc(xb.len())?;
+    let out_buf = backend.malloc(xb.len())?;
+    backend.memcpy_h2d_sync(&x_buf, &xb, &stream)?;
+    backend.memcpy_h2d_sync(&w_buf, &wb, &stream)?;
+    backend.memcpy_h2d_sync(&m_buf, &mb, &stream)?;
+    backend.memcpy_h2d_sync(&oth_buf, &ob, &stream)?;
+    backend.memcpy_h2d_sync(&i_buf, &ib, &stream)?;
+    backend.zero_device_buf(&out_buf, &stream)?;
+
+    let tx = HgTensor::row_major_2d(x_buf.ptr, rows, h, HG_BF16);
+    let tw = HgTensor::row_major_1d(w_buf.ptr, h, HG_BF16);
+    let tm = HgTensor::row_major_2d(m_buf.ptr, nm, 6 * h, HG_BF16);
+    let toth = HgTensor::row_major_2d(oth_buf.ptr, rows, h, HG_BF16);
+    let ti = HgTensor::row_major_1d(i_buf.ptr, rows, HG_I32);
+    let mut tmid = HgTensor::row_major_2d(mid_buf.ptr, rows, h, HG_BF16);
+    let mut tout = HgTensor::row_major_2d(out_buf.ptr, rows, h, HG_BF16);
+    let margs = HgAdalnModulateArgs {
+        x: &tx, weight: &tw, mod_table: &tm, indices: &ti, out: &mut tmid,
+        shift_col_offset: 0, scale_col_offset: h, eps: 1e-5, do_rmsnorm: 1,
+    };
+    let gargs = HgAdalnGateResidualArgs {
+        residual: &tmid, other: &toth, mod_table: &tm, indices: &ti, out: &mut tout,
+        gate_col_offset: 2 * h,
+    };
+    let mut ws_b = 0usize;
+    backend.check(unsafe { mod_ws(&margs, &mut ws_b) }, "adaln_modulate_workspace")?;
+    let ws = backend.malloc(ws_b)?;
+    run_sys_compliance_harness(backend, spec, label, &stream, &out_buf, xb.len(), || {
+        backend.check(unsafe { mod_fn(&margs, ws.ptr, ws.bytes, stream.ptr) }, "adaln_modulate")?;
+        backend.check(unsafe { gate_fn(&gargs, ptr::null_mut(), 0, stream.ptr) }, "adaln_gate_residual")
+    })
+}
+
+fn check_qknorm_rope_3d_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -> Result<Gate2Entry> {
+    let label = "OP-C5_sys";
+    let Some(ws_fn) = backend.vt().qknorm_rope_3d_workspace else {
+        return Ok(skipped_entry(label, "qknorm_rope_3d_workspace is NULL (Phase 2 Video)"));
+    };
+    let Some(run_fn) = backend.vt().qknorm_rope_3d else {
+        return Ok(skipped_entry(label, "qknorm_rope_3d is NULL (Phase 2 Video)"));
+    };
+    let (tok, nh, hd, rd) = if backend.caps.is_reference_cpu != 0 {
+        (8i64, 4i64, 128i64, 96i32)
+    } else {
+        (512i64, 56i64, 128i64, 96i32)
+    };
+    let mut rng = Rng::new(7501);
+    let qb = u16_slice_to_bytes(&(0..(tok * nh * hd) as usize).map(|_| rng.next_bf16(-1.0, 1.0)).collect::<Vec<_>>());
+    let kb = u16_slice_to_bytes(&(0..(tok * nh * hd) as usize).map(|_| rng.next_bf16(-1.0, 1.0)).collect::<Vec<_>>());
+    let wb = u16_slice_to_bytes(&(0..hd as usize).map(|_| rng.next_bf16(0.5, 1.5)).collect::<Vec<_>>());
+    let csb = u16_slice_to_bytes(&(0..(tok * rd as i64) as usize).map(|_| rng.next_bf16(-1.0, 1.0)).collect::<Vec<_>>());
+    let pos: Vec<i32> = (0..tok as i32).collect();
+    let pb = i32_slice_to_bytes(&pos);
+
+    let stream = backend.stream_create()?;
+    let q_buf = backend.malloc(qb.len())?;
+    let k_buf = backend.malloc(kb.len())?;
+    let w_buf = backend.malloc(wb.len())?;
+    let cs_buf = backend.malloc(csb.len())?;
+    let p_buf = backend.malloc(pb.len())?;
+    let qo_buf = backend.malloc(qb.len())?;
+    let ko_buf = backend.malloc(kb.len())?;
+    backend.memcpy_h2d_sync(&q_buf, &qb, &stream)?;
+    backend.memcpy_h2d_sync(&k_buf, &kb, &stream)?;
+    backend.memcpy_h2d_sync(&w_buf, &wb, &stream)?;
+    backend.memcpy_h2d_sync(&cs_buf, &csb, &stream)?;
+    backend.memcpy_h2d_sync(&p_buf, &pb, &stream)?;
+    backend.zero_device_buf(&qo_buf, &stream)?;
+
+    let tq = HgTensor::row_major_3d(q_buf.ptr, tok, nh, hd, HG_BF16);
+    let tk = HgTensor::row_major_3d(k_buf.ptr, tok, nh, hd, HG_BF16);
+    let tw = HgTensor::row_major_1d(w_buf.ptr, hd, HG_BF16);
+    let tcs = HgTensor::row_major_2d(cs_buf.ptr, tok, rd as i64, HG_BF16);
+    let tp = HgTensor::row_major_1d(p_buf.ptr, tok, HG_I32);
+    let mut tqo = HgTensor::row_major_3d(qo_buf.ptr, tok, nh, hd, HG_BF16);
+    let mut tko = HgTensor::row_major_3d(ko_buf.ptr, tok, nh, hd, HG_BF16);
+    let args = HgQknormRope3dArgs {
+        q: &tq, k: &tk, q_weight: &tw, k_weight: &tw, cos_sin_cache: &tcs, positions: &tp,
+        q_out: &mut tqo, k_out: &mut tko, rot_dim: rd, eps: 1e-5,
+    };
+    let mut ws_b = 0usize;
+    backend.check(unsafe { ws_fn(&args, &mut ws_b) }, "qknorm_rope_3d_workspace")?;
+    let ws = backend.malloc(ws_b)?;
+    run_sys_compliance_harness(backend, spec, label, &stream, &qo_buf, qb.len(), || {
+        backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "qknorm_rope_3d")
+    })
+}
+
+fn check_dit_attn_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -> Result<Gate2Entry> {
+    let label = "OP-C6_sys";
+    let Some(ws_fn) = backend.vt().dit_attn_varlen_workspace else {
+        return Ok(skipped_entry(label, "dit_attn_varlen_workspace is NULL (Phase 2 Video)"));
+    };
+    let Some(run_fn) = backend.vt().dit_attn_varlen else {
+        return Ok(skipped_entry(label, "dit_attn_varlen is NULL (Phase 2 Video)"));
+    };
+    let (seq, nh, hd) = if backend.caps.is_reference_cpu != 0 {
+        (32i64, 2i64, 128i64)
+    } else {
+        (512i64, 7i64, 128i64)
+    };
+    let mut rng = Rng::new(7601);
+    let qb = u16_slice_to_bytes(&(0..(seq * nh * hd) as usize).map(|_| rng.next_bf16(-0.5, 0.5)).collect::<Vec<_>>());
+    let kb = u16_slice_to_bytes(&(0..(seq * nh * hd) as usize).map(|_| rng.next_bf16(-0.5, 0.5)).collect::<Vec<_>>());
+    let vb = u16_slice_to_bytes(&(0..(seq * nh * hd) as usize).map(|_| rng.next_bf16(-0.5, 0.5)).collect::<Vec<_>>());
+    let cu = vec![0i32, seq as i32];
+    let cub = i32_slice_to_bytes(&cu);
+
+    let stream = backend.stream_create()?;
+    let q_buf = backend.malloc(qb.len())?;
+    let k_buf = backend.malloc(kb.len())?;
+    let v_buf = backend.malloc(vb.len())?;
+    let cu_buf = backend.malloc(cub.len())?;
+    let out_buf = backend.malloc(qb.len())?;
+    backend.memcpy_h2d_sync(&q_buf, &qb, &stream)?;
+    backend.memcpy_h2d_sync(&k_buf, &kb, &stream)?;
+    backend.memcpy_h2d_sync(&v_buf, &vb, &stream)?;
+    backend.memcpy_h2d_sync(&cu_buf, &cub, &stream)?;
+    backend.zero_device_buf(&out_buf, &stream)?;
+
+    let tq = HgTensor::row_major_3d(q_buf.ptr, seq, nh, hd, HG_BF16);
+    let tk = HgTensor::row_major_3d(k_buf.ptr, seq, nh, hd, HG_BF16);
+    let tv = HgTensor::row_major_3d(v_buf.ptr, seq, nh, hd, HG_BF16);
+    let tcu = HgTensor::row_major_1d(cu_buf.ptr, 2, HG_I32);
+    let mut tout = HgTensor::row_major_3d(out_buf.ptr, seq, nh, hd, HG_BF16);
+    let args = HgDitAttnVarlenArgs {
+        q: &tq, k: &tk, v: &tv, cu_seqlens: &tcu, out: &mut tout,
+        softmax_scale: (hd as f32).powf(-0.5),
+        descale_q: 1.0, descale_k: 1.0, descale_v: 1.0, is_causal: 0,
+    };
+    let mut ws_b = 0usize;
+    backend.check(unsafe { ws_fn(&args, &mut ws_b) }, "dit_attn_varlen_workspace")?;
+    let ws = backend.malloc(ws_b)?;
+    run_sys_compliance_harness(backend, spec, label, &stream, &out_buf, qb.len(), || {
+        backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "dit_attn_varlen")
+    })
+}
+
+fn check_ulysses_pack_merge_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -> Result<Gate2Entry> {
+    let label = "OP-C7_pack_merge_sys";
+    let Some(pack_fn) = backend.vt().ulysses_pack_qkv else {
+        return Ok(skipped_entry(label, "ulysses_pack_qkv is NULL (Phase 2 Video)"));
+    };
+    let Some(merge_fn) = backend.vt().ulysses_merge_heads else {
+        return Ok(skipped_entry(label, "ulysses_merge_heads is NULL (Phase 2 Video)"));
+    };
+    let (rows, nh, hd, ws_sp) = if backend.caps.is_reference_cpu != 0 {
+        (8i64, 16i64, 128i64, 8i32)
+    } else {
+        (256i64, 56i64, 128i64, 8i32)
+    };
+    let hl = nh / (ws_sp as i64);
+    let mut rng = Rng::new(7701);
+    let qb = u16_slice_to_bytes(&(0..(rows * nh * hd) as usize).map(|_| rng.next_bf16(-1.0, 1.0)).collect::<Vec<_>>());
+    let stream = backend.stream_create()?;
+    let q_buf = backend.malloc(qb.len())?;
+    let pack_buf = backend.malloc(qb.len() * 3)?;
+    let out_buf = backend.malloc(qb.len())?;
+    backend.memcpy_h2d_sync(&q_buf, &qb, &stream)?;
+    backend.zero_device_buf(&pack_buf, &stream)?;
+    backend.zero_device_buf(&out_buf, &stream)?;
+
+    let tq = HgTensor::row_major_3d(q_buf.ptr, rows, nh, hd, HG_BF16);
+    let mut tpack = HgTensor::row_major_2d(pack_buf.ptr, ws_sp as i64, rows * hl * 3 * hd, HG_BF16);
+    let pargs = HgUlyssesPackQkvArgs { q: &tq, k: &tq, v: &tq, packed_out: &mut tpack, world_size: ws_sp };
+    let mut trecv = HgTensor::default();
+    trecv.data = q_buf.ptr;
+    trecv.dtype = HG_BF16;
+    trecv.ndim = 4;
+    trecv.shape = [ws_sp as i64, rows, hl, hd];
+    trecv.stride = [rows * hl * hd, hl * hd, hd, 1];
+    let mut tout = HgTensor::row_major_3d(out_buf.ptr, rows, nh, hd, HG_BF16);
+    let margs = HgUlyssesMergeHeadsArgs { recv_buf: &trecv, out: &mut tout, world_size: ws_sp };
+    run_sys_compliance_harness(backend, spec, label, &stream, &out_buf, qb.len(), || {
+        backend.check(unsafe { pack_fn(&pargs, ptr::null_mut(), 0, stream.ptr) }, "ulysses_pack_qkv")?;
+        backend.check(unsafe { merge_fn(&margs, ptr::null_mut(), 0, stream.ptr) }, "ulysses_merge_heads")
+    })
+}
+
+fn check_ulysses8_multiprocess(backend: &LoadedBackend) -> Result<Gate2Entry> {
+    let label = "ulysses8_8process_nvlink_a2a";
+    if backend.vt().ulysses_a2a.is_none() || backend.vt().ep_create.is_none() {
+        return Ok(skipped_entry(label, "OP-C7 ulysses_a2a not implemented"));
+    }
+    if backend.caps.is_reference_cpu != 0 {
+        return Ok(skipped_entry(label, "single-host CPU reference skips 8-GPU NVLink P2P"));
+    }
+    if backend.caps.num_devices < 8 {
+        return Ok(skipped_entry(
+            label,
+            &format!("requires 8 devices for Ulysses SP8 (visible={})", backend.caps.num_devices),
+        ));
+    }
+    let exe = std::env::current_exe().context("cannot resolve current executable path")?;
+    let dir = std::env::temp_dir().join(format!("hg_ul8_g2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let tag = format!("ul8_{}", std::process::id());
+
+    let mut handles = Vec::new();
+    for rank in 0..8 {
+        let h = Command::new(&exe)
+            .arg("--ulysses-worker")
+            .arg("--backend")
+            .arg(&backend.path)
+            .arg("--ep-dir")
+            .arg(&dir)
+            .arg("--ep-tag")
+            .arg(&tag)
+            .arg("--ep-rank")
+            .arg(rank.to_string())
+            .arg("--ep-ranks")
+            .arg("8")
+            .spawn()
+            .with_context(|| format!("failed spawning ulysses worker rank {}", rank))?;
+        handles.push((rank, h));
+    }
+    let mut failed = Vec::new();
+    for (rank, mut h) in handles {
+        let st = h.wait()?;
+        if !st.success() {
+            failed.push(format!("rank {} exit {:?}", rank, st.code()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(Gate2Entry {
+        check: label.into(),
+        status: if failed.is_empty() { "PASS" } else { "FAIL" }.into(),
+        mem_delta_bytes: None,
+        host_launch_us: None,
+        graph_match: None,
+        detail: if failed.is_empty() {
+            "8 OS processes completed NVLink P2P ulysses_a2a with exact peer verification".into()
+        } else {
+            failed.join("; ")
+        },
+    })
+}
+
+fn check_swiglu_quant_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -> Result<Gate2Entry> {
+    let label = "OP-C8_sys";
+    let Some(ws_fn) = backend.vt().swiglu_quant_workspace else {
+        return Ok(skipped_entry(label, "swiglu_quant_workspace is NULL (Phase 2 Video)"));
+    };
+    let Some(run_fn) = backend.vt().swiglu_quant else {
+        return Ok(skipped_entry(label, "swiglu_quant is NULL (Phase 2 Video)"));
+    };
+    let (rows, ffn) = if backend.caps.is_reference_cpu != 0 {
+        (8i64, 512i64)
+    } else {
+        (512i64, 14336i64)
+    };
+    let mut rng = Rng::new(7801);
+    let gub = u16_slice_to_bytes(&(0..(rows * 2 * ffn) as usize).map(|_| rng.next_bf16(-1.5, 1.5)).collect::<Vec<_>>());
+    let kb = ffn / 32;
+    let r_pad = ((rows + 127) / 128) * 128;
+    let kb_pad = ((kb + 3) / 4) * 4;
+    let stream = backend.stream_create()?;
+    let gu_buf = backend.malloc(gub.len())?;
+    let out_buf = backend.malloc((rows * ffn) as usize)?;
+    let sf_buf = backend.malloc((r_pad * kb_pad) as usize)?;
+    backend.memcpy_h2d_sync(&gu_buf, &gub, &stream)?;
+    backend.zero_device_buf(&out_buf, &stream)?;
+    backend.zero_device_buf(&sf_buf, &stream)?;
+
+    let tgu = HgTensor::row_major_2d(gu_buf.ptr, rows, 2 * ffn, HG_BF16);
+    let mut tout = HgTensor::row_major_2d(out_buf.ptr, rows, ffn, HG_FP8_E4M3);
+    let mut tsf = HgTensor::row_major_2d(sf_buf.ptr, rows, kb, HG_UE8M0);
+    let args = HgSwigluQuantArgs {
+        gate_up: &tgu, out: &mut tout, out_scale: &mut tsf, group_size: 32, swizzle_32_4_4: 1,
+    };
+    let mut ws_b = 0usize;
+    backend.check(unsafe { ws_fn(&args, &mut ws_b) }, "swiglu_quant_workspace")?;
+    let ws = backend.malloc(ws_b)?;
+    run_sys_compliance_harness(backend, spec, label, &stream, &out_buf, (rows * ffn) as usize, || {
+        backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "swiglu_quant")
+    })
+}
+
+fn check_temporal_groupnorm_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -> Result<Gate2Entry> {
+    let label = "OP-C9_sys";
+    let Some(ws_fn) = backend.vt().temporal_groupnorm_silu_workspace else {
+        return Ok(skipped_entry(label, "temporal_groupnorm_silu_workspace is NULL (Phase 2 Video)"));
+    };
+    let Some(run_fn) = backend.vt().temporal_groupnorm_silu else {
+        return Ok(skipped_entry(label, "temporal_groupnorm_silu is NULL (Phase 2 Video)"));
+    };
+    let (t, c, s) = if backend.caps.is_reference_cpu != 0 {
+        (2i64, 64i64, 64i64)
+    } else {
+        (5i64, 256i64, 4096i64)
+    };
+    let mut rng = Rng::new(7901);
+    let xb = f32_slice_to_bytes(&(0..(t * c * s) as usize).map(|_| rng.next_f32(-1.0, 1.0)).collect::<Vec<_>>());
+    let wb = f32_slice_to_bytes(&(0..c as usize).map(|_| rng.next_f32(0.5, 1.5)).collect::<Vec<_>>());
+    let bb = f32_slice_to_bytes(&(0..c as usize).map(|_| rng.next_f32(-0.2, 0.2)).collect::<Vec<_>>());
+    let stream = backend.stream_create()?;
+    let x_buf = backend.malloc(xb.len())?;
+    let w_buf = backend.malloc(wb.len())?;
+    let b_buf = backend.malloc(bb.len())?;
+    let out_buf = backend.malloc(xb.len())?;
+    backend.memcpy_h2d_sync(&x_buf, &xb, &stream)?;
+    backend.memcpy_h2d_sync(&w_buf, &wb, &stream)?;
+    backend.memcpy_h2d_sync(&b_buf, &bb, &stream)?;
+    backend.zero_device_buf(&out_buf, &stream)?;
+
+    let tx = HgTensor::row_major_3d(x_buf.ptr, t, c, s, HG_F32);
+    let tw = HgTensor::row_major_1d(w_buf.ptr, c, HG_F32);
+    let tb = HgTensor::row_major_1d(b_buf.ptr, c, HG_F32);
+    let mut tout = HgTensor::row_major_3d(out_buf.ptr, t, c, s, HG_F32);
+    let args = HgTemporalGroupnormSiluArgs {
+        x: &tx, weight: &tw, bias: &tb, out: &mut tout, num_groups: 32, eps: 1e-6, do_silu: 1,
+    };
+    let mut ws_b = 0usize;
+    backend.check(unsafe { ws_fn(&args, &mut ws_b) }, "temporal_groupnorm_silu_workspace")?;
+    let ws = backend.malloc(ws_b)?;
+    run_sys_compliance_harness(backend, spec, label, &stream, &out_buf, xb.len(), || {
+        backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "temporal_groupnorm_silu")
+    })
+}
+
 pub fn run_gate2(
     backend: &LoadedBackend,
     spec: &SpecConfig,
@@ -1195,6 +1546,25 @@ pub fn run_gate2(
     }
     if ops.contains(&OpId::OpC3) && !spec.op_c3.is_empty() {
         entries.push(check_vision_system_compliance(backend, spec)?);
+    }
+    if ops.contains(&OpId::OpC4) && !spec.op_c4.is_empty() {
+        entries.push(check_adaln_system_compliance(backend, spec)?);
+    }
+    if ops.contains(&OpId::OpC5) && !spec.op_c5.is_empty() {
+        entries.push(check_qknorm_rope_3d_system_compliance(backend, spec)?);
+    }
+    if ops.contains(&OpId::OpC6) && !spec.op_c6.is_empty() {
+        entries.push(check_dit_attn_system_compliance(backend, spec)?);
+    }
+    if ops.contains(&OpId::OpC7) && !spec.op_c7.is_empty() {
+        entries.push(check_ulysses_pack_merge_system_compliance(backend, spec)?);
+        entries.push(check_ulysses8_multiprocess(backend)?);
+    }
+    if ops.contains(&OpId::OpC8) && !spec.op_c8.is_empty() {
+        entries.push(check_swiglu_quant_system_compliance(backend, spec)?);
+    }
+    if ops.contains(&OpId::OpC9) && !spec.op_c9.is_empty() {
+        entries.push(check_temporal_groupnorm_system_compliance(backend, spec)?);
     }
     Ok(entries)
 }

@@ -784,6 +784,25 @@ static const hg_vtable_t kCpuRefVtable = {
     .vision_rope_2d = cpu_vision_rope_2d,
     .vision_attn_varlen_workspace = cpu_vision_attn_varlen_workspace,
     .vision_attn_varlen = cpu_vision_attn_varlen,
+
+    .adaln_modulate_workspace = cpu_adaln_modulate_workspace,
+    .adaln_modulate = cpu_adaln_modulate,
+    .adaln_gate_residual_workspace = cpu_adaln_gate_residual_workspace,
+    .adaln_gate_residual = cpu_adaln_gate_residual,
+    .qknorm_rope_3d_workspace = cpu_qknorm_rope_3d_workspace,
+    .qknorm_rope_3d = cpu_qknorm_rope_3d,
+    .dit_attn_varlen_workspace = cpu_dit_attn_varlen_workspace,
+    .dit_attn_varlen = cpu_dit_attn_varlen,
+    .ulysses_pack_qkv_workspace = cpu_ulysses_pack_qkv_workspace,
+    .ulysses_pack_qkv = cpu_ulysses_pack_qkv,
+    .ulysses_a2a_workspace = cpu_ulysses_a2a_workspace,
+    .ulysses_a2a = cpu_ulysses_a2a,
+    .ulysses_merge_heads_workspace = cpu_ulysses_merge_heads_workspace,
+    .ulysses_merge_heads = cpu_ulysses_merge_heads,
+    .swiglu_quant_workspace = cpu_swiglu_quant_workspace,
+    .swiglu_quant = cpu_swiglu_quant,
+    .temporal_groupnorm_silu_workspace = cpu_temporal_groupnorm_silu_workspace,
+    .temporal_groupnorm_silu = cpu_temporal_groupnorm_silu,
 };
 
 }  // namespace hg_cpu

@@ -413,6 +413,110 @@ pub struct HgVisionAttnArgs {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HgAdalnModulateArgs {
+    pub x: *const HgTensor,
+    pub weight: *const HgTensor,
+    pub mod_table: *const HgTensor,
+    pub indices: *const HgTensor,
+    pub out: *mut HgTensor,
+    pub shift_col_offset: i64,
+    pub scale_col_offset: i64,
+    pub eps: f32,
+    pub do_rmsnorm: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HgAdalnGateResidualArgs {
+    pub residual: *const HgTensor,
+    pub other: *const HgTensor,
+    pub mod_table: *const HgTensor,
+    pub indices: *const HgTensor,
+    pub out: *mut HgTensor,
+    pub gate_col_offset: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HgQknormRope3dArgs {
+    pub q: *const HgTensor,
+    pub k: *const HgTensor,
+    pub q_weight: *const HgTensor,
+    pub k_weight: *const HgTensor,
+    pub cos_sin_cache: *const HgTensor,
+    pub positions: *const HgTensor,
+    pub q_out: *mut HgTensor,
+    pub k_out: *mut HgTensor,
+    pub rot_dim: i32,
+    pub eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HgDitAttnVarlenArgs {
+    pub q: *const HgTensor,
+    pub k: *const HgTensor,
+    pub v: *const HgTensor,
+    pub cu_seqlens: *const HgTensor,
+    pub out: *mut HgTensor,
+    pub softmax_scale: f32,
+    pub descale_q: f32,
+    pub descale_k: f32,
+    pub descale_v: f32,
+    pub is_causal: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HgUlyssesPackQkvArgs {
+    pub q: *const HgTensor,
+    pub k: *const HgTensor,
+    pub v: *const HgTensor,
+    pub packed_out: *mut HgTensor,
+    pub world_size: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HgUlyssesA2aArgs {
+    pub ep_handle: HgEpHandle,
+    pub send_buf: *const HgTensor,
+    pub recv_buf: *mut HgTensor,
+    pub world_size: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HgUlyssesMergeHeadsArgs {
+    pub recv_buf: *const HgTensor,
+    pub out: *mut HgTensor,
+    pub world_size: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HgSwigluQuantArgs {
+    pub gate_up: *const HgTensor,
+    pub out: *mut HgTensor,
+    pub out_scale: *mut HgTensor,
+    pub group_size: i32,
+    pub swizzle_32_4_4: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HgTemporalGroupnormSiluArgs {
+    pub x: *const HgTensor,
+    pub weight: *const HgTensor,
+    pub bias: *const HgTensor,
+    pub out: *mut HgTensor,
+    pub num_groups: i32,
+    pub eps: f32,
+    pub do_silu: i32,
+}
+
+#[repr(C)]
 pub struct HgVtable {
     pub abi_version: u32,
     pub struct_size: u32,
@@ -542,6 +646,26 @@ pub struct HgVtable {
     pub vision_rope_2d: Option<unsafe extern "C" fn(*const HgVisionRope2dArgs, *mut c_void, usize, *mut c_void) -> i32>,
     pub vision_attn_varlen_workspace: Option<unsafe extern "C" fn(*const HgVisionAttnArgs, *mut usize) -> i32>,
     pub vision_attn_varlen: Option<unsafe extern "C" fn(*const HgVisionAttnArgs, *mut c_void, usize, *mut c_void) -> i32>,
+
+    /* Phase 2 Video Model Extension Slots (OP-C4..C9) */
+    pub adaln_modulate_workspace: Option<unsafe extern "C" fn(*const HgAdalnModulateArgs, *mut usize) -> i32>,
+    pub adaln_modulate: Option<unsafe extern "C" fn(*const HgAdalnModulateArgs, *mut c_void, usize, *mut c_void) -> i32>,
+    pub adaln_gate_residual_workspace: Option<unsafe extern "C" fn(*const HgAdalnGateResidualArgs, *mut usize) -> i32>,
+    pub adaln_gate_residual: Option<unsafe extern "C" fn(*const HgAdalnGateResidualArgs, *mut c_void, usize, *mut c_void) -> i32>,
+    pub qknorm_rope_3d_workspace: Option<unsafe extern "C" fn(*const HgQknormRope3dArgs, *mut usize) -> i32>,
+    pub qknorm_rope_3d: Option<unsafe extern "C" fn(*const HgQknormRope3dArgs, *mut c_void, usize, *mut c_void) -> i32>,
+    pub dit_attn_varlen_workspace: Option<unsafe extern "C" fn(*const HgDitAttnVarlenArgs, *mut usize) -> i32>,
+    pub dit_attn_varlen: Option<unsafe extern "C" fn(*const HgDitAttnVarlenArgs, *mut c_void, usize, *mut c_void) -> i32>,
+    pub ulysses_pack_qkv_workspace: Option<unsafe extern "C" fn(*const HgUlyssesPackQkvArgs, *mut usize) -> i32>,
+    pub ulysses_pack_qkv: Option<unsafe extern "C" fn(*const HgUlyssesPackQkvArgs, *mut c_void, usize, *mut c_void) -> i32>,
+    pub ulysses_a2a_workspace: Option<unsafe extern "C" fn(*const HgUlyssesA2aArgs, *mut usize) -> i32>,
+    pub ulysses_a2a: Option<unsafe extern "C" fn(*const HgUlyssesA2aArgs, *mut c_void, usize, *mut c_void) -> i32>,
+    pub ulysses_merge_heads_workspace: Option<unsafe extern "C" fn(*const HgUlyssesMergeHeadsArgs, *mut usize) -> i32>,
+    pub ulysses_merge_heads: Option<unsafe extern "C" fn(*const HgUlyssesMergeHeadsArgs, *mut c_void, usize, *mut c_void) -> i32>,
+    pub swiglu_quant_workspace: Option<unsafe extern "C" fn(*const HgSwigluQuantArgs, *mut usize) -> i32>,
+    pub swiglu_quant: Option<unsafe extern "C" fn(*const HgSwigluQuantArgs, *mut c_void, usize, *mut c_void) -> i32>,
+    pub temporal_groupnorm_silu_workspace: Option<unsafe extern "C" fn(*const HgTemporalGroupnormSiluArgs, *mut usize) -> i32>,
+    pub temporal_groupnorm_silu: Option<unsafe extern "C" fn(*const HgTemporalGroupnormSiluArgs, *mut c_void, usize, *mut c_void) -> i32>,
 }
 
 pub fn status_name(code: i32) -> &'static str {

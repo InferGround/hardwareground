@@ -67,6 +67,7 @@ OBJS := \
 	build/hg_b200_kernels_b.o \
 	build/hg_b200_kernels_a.o \
 	build/hg_b200_kernels_c.o \
+	build/hg_b200_kernels_video.o \
 	build/hg_b200_mla.o \
 	build/hg_b200_indexer.o \
 	build/hg_b200_ep.o \
@@ -94,6 +95,9 @@ build/hg_b200_kernels_a.o: src/hg_b200_kernels_a.cu src/hg_b200_common.hpp ../..
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 build/hg_b200_kernels_c.o: src/hg_b200_kernels_c.cu src/hg_b200_common.hpp ../../spec/dsv41f/v1/hg_abi.h | build
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
+build/hg_b200_kernels_video.o: src/hg_b200_kernels_video.cu src/hg_b200_common.hpp ../../spec/dsv41f/v1/hg_abi.h | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 build/hg_b200_ep.o: src/hg_b200_ep.cu src/hg_b200_common.hpp ../../spec/dsv41f/v1/hg_abi.h | build

@@ -1805,6 +1805,272 @@ static int32_t b200_vision_attn_varlen(const hg_vision_attn_args_t* args,
 }
 
 /* ========================================================================= *
+ * Phase 2 Video Model Extensions (OP-C4..C9)
+ * ========================================================================= */
+
+static int32_t b200_adaln_modulate_workspace(const hg_adaln_modulate_args_t* args, size_t* out_bytes) {
+    if (!args || !out_bytes) return failf(HG_ERR_INVALID, "adaln_modulate_workspace: null pointer");
+    if (!args->x || !args->mod_table || !args->indices || !args->out) {
+        return failf(HG_ERR_INVALID, "adaln_modulate_workspace: null required tensor");
+    }
+    if (args->x->ndim != 2 || args->out->ndim != 2 || args->mod_table->ndim != 2 || args->indices->ndim != 1) {
+        return failf(HG_ERR_SHAPE, "adaln_modulate_workspace: invalid tensor rank");
+    }
+    const int64_t rows = args->x->shape[0];
+    const int64_t hidden = args->x->shape[1];
+    if (args->out->shape[0] != rows || args->out->shape[1] != hidden || args->indices->shape[0] != rows ||
+        args->shift_col_offset < 0 || args->scale_col_offset < 0 ||
+        args->shift_col_offset + hidden > args->mod_table->shape[1] ||
+        args->scale_col_offset + hidden > args->mod_table->shape[1]) {
+        return failf(HG_ERR_SHAPE, "adaln_modulate_workspace: shape or column offset mismatch");
+    }
+    if (args->x->dtype != HG_BF16 || args->out->dtype != HG_BF16 ||
+        args->mod_table->dtype != HG_BF16 || args->indices->dtype != HG_I32) {
+        return failf(HG_ERR_UNSUPPORTED, "adaln_modulate_workspace: expects BF16 and I32");
+    }
+    *out_bytes = 0;
+    return HG_OK;
+}
+
+static int32_t b200_adaln_modulate(const hg_adaln_modulate_args_t* args,
+                                   void* workspace, size_t workspace_bytes, void* stream) {
+    (void)workspace;
+    (void)workspace_bytes;
+    size_t req = 0;
+    int32_t st = b200_adaln_modulate_workspace(args, &req);
+    if (st != HG_OK) return st;
+    return launch_adaln_modulate_cuda(args, stream);
+}
+
+static int32_t b200_adaln_gate_residual_workspace(const hg_adaln_gate_residual_args_t* args, size_t* out_bytes) {
+    if (!args || !out_bytes) return failf(HG_ERR_INVALID, "adaln_gate_residual_workspace: null pointer");
+    if (!args->residual || !args->other || !args->mod_table || !args->indices || !args->out) {
+        return failf(HG_ERR_INVALID, "adaln_gate_residual_workspace: null required tensor");
+    }
+    const int64_t rows = args->residual->shape[0];
+    const int64_t hidden = args->residual->shape[1];
+    if (args->residual->ndim != 2 || args->other->ndim != 2 || args->out->ndim != 2 ||
+        args->mod_table->ndim != 2 || args->indices->ndim != 1 ||
+        args->other->shape[0] != rows || args->other->shape[1] != hidden ||
+        args->out->shape[0] != rows || args->out->shape[1] != hidden ||
+        args->indices->shape[0] != rows ||
+        args->gate_col_offset < 0 || args->gate_col_offset + hidden > args->mod_table->shape[1]) {
+        return failf(HG_ERR_SHAPE, "adaln_gate_residual_workspace: shape mismatch");
+    }
+    if (args->residual->dtype != HG_BF16 || args->other->dtype != HG_BF16 ||
+        args->mod_table->dtype != HG_BF16 || args->out->dtype != HG_BF16 ||
+        args->indices->dtype != HG_I32) {
+        return failf(HG_ERR_UNSUPPORTED, "adaln_gate_residual_workspace: expects BF16 and I32");
+    }
+    *out_bytes = 0;
+    return HG_OK;
+}
+
+static int32_t b200_adaln_gate_residual(const hg_adaln_gate_residual_args_t* args,
+                                        void* workspace, size_t workspace_bytes, void* stream) {
+    (void)workspace;
+    (void)workspace_bytes;
+    size_t req = 0;
+    int32_t st = b200_adaln_gate_residual_workspace(args, &req);
+    if (st != HG_OK) return st;
+    return launch_adaln_gate_residual_cuda(args, stream);
+}
+
+static int32_t b200_qknorm_rope_3d_workspace(const hg_qknorm_rope_3d_args_t* args, size_t* out_bytes) {
+    if (!args || !out_bytes) return failf(HG_ERR_INVALID, "qknorm_rope_3d_workspace: null pointer");
+    if (!args->q || !args->k || !args->cos_sin_cache || !args->positions || !args->q_out || !args->k_out) {
+        return failf(HG_ERR_INVALID, "qknorm_rope_3d_workspace: null required tensor");
+    }
+    if (args->q->ndim != 3 || args->k->ndim != 3 || args->q_out->ndim != 3 || args->k_out->ndim != 3 ||
+        args->cos_sin_cache->ndim != 2 || args->positions->ndim != 1) {
+        return failf(HG_ERR_SHAPE, "qknorm_rope_3d_workspace: invalid rank");
+    }
+    const int64_t tokens = args->q->shape[0];
+    const int64_t hd = args->q->shape[2];
+    if (args->k->shape[0] != tokens || args->k->shape[2] != hd ||
+        args->q_out->shape[0] != tokens || args->q_out->shape[1] != args->q->shape[1] || args->q_out->shape[2] != hd ||
+        args->k_out->shape[0] != tokens || args->k_out->shape[1] != args->k->shape[1] || args->k_out->shape[2] != hd ||
+        args->positions->shape[0] != tokens ||
+        args->rot_dim < 0 || (args->rot_dim & 1) != 0 || args->rot_dim > hd ||
+        args->cos_sin_cache->shape[1] != args->rot_dim) {
+        return failf(HG_ERR_SHAPE, "qknorm_rope_3d_workspace: shape mismatch");
+    }
+    if (args->q->dtype != HG_BF16 || args->k->dtype != HG_BF16 ||
+        args->q_out->dtype != HG_BF16 || args->k_out->dtype != HG_BF16 ||
+        args->cos_sin_cache->dtype != HG_BF16 || args->positions->dtype != HG_I32) {
+        return failf(HG_ERR_UNSUPPORTED, "qknorm_rope_3d_workspace: expects BF16 and I32");
+    }
+    *out_bytes = 0;
+    return HG_OK;
+}
+
+static int32_t b200_qknorm_rope_3d(const hg_qknorm_rope_3d_args_t* args,
+                                   void* workspace, size_t workspace_bytes, void* stream) {
+    (void)workspace;
+    (void)workspace_bytes;
+    size_t req = 0;
+    int32_t st = b200_qknorm_rope_3d_workspace(args, &req);
+    if (st != HG_OK) return st;
+    return launch_qknorm_rope_3d_cuda(args, stream);
+}
+
+static int32_t b200_dit_attn_varlen_workspace(const hg_dit_attn_varlen_args_t* args, size_t* out_bytes) {
+    if (!args || !out_bytes) return failf(HG_ERR_INVALID, "dit_attn_varlen_workspace: null pointer");
+    if (!args->q || !args->k || !args->v || !args->cu_seqlens || !args->out) {
+        return failf(HG_ERR_INVALID, "dit_attn_varlen_workspace: null required tensor");
+    }
+    if (args->q->ndim != 3 || args->k->ndim != 3 || args->v->ndim != 3 ||
+        args->out->ndim != 3 || args->cu_seqlens->ndim != 1) {
+        return failf(HG_ERR_SHAPE, "dit_attn_varlen_workspace: invalid rank");
+    }
+    const int64_t total = args->q->shape[0];
+    const int64_t hq = args->q->shape[1];
+    const int64_t hkv = args->k->shape[1];
+    const int64_t hd = args->q->shape[2];
+    if (args->k->shape[0] != total || args->v->shape[0] != total || args->out->shape[0] != total ||
+        args->v->shape[1] != hkv || args->out->shape[1] != hq ||
+        args->k->shape[2] != hd || args->v->shape[2] != hd || args->out->shape[2] != hd ||
+        hkv <= 0 || (hq % hkv) != 0) {
+        return failf(HG_ERR_SHAPE, "dit_attn_varlen_workspace: shape or GQA mismatch");
+    }
+    const bool qkv_ok = (args->q->dtype == HG_BF16 && args->k->dtype == HG_BF16 && args->v->dtype == HG_BF16) ||
+                        (args->q->dtype == HG_FP8_E4M3 && args->k->dtype == HG_FP8_E4M3 && args->v->dtype == HG_FP8_E4M3);
+    if (!qkv_ok || args->out->dtype != HG_BF16 || args->cu_seqlens->dtype != HG_I32) {
+        return failf(HG_ERR_UNSUPPORTED, "dit_attn_varlen_workspace: expects BF16/FP8 QKV, BF16 out, I32 cu_seqlens");
+    }
+    *out_bytes = 0;
+    return HG_OK;
+}
+
+static int32_t b200_dit_attn_varlen(const hg_dit_attn_varlen_args_t* args,
+                                    void* workspace, size_t workspace_bytes, void* stream) {
+    (void)workspace;
+    (void)workspace_bytes;
+    size_t req = 0;
+    int32_t st = b200_dit_attn_varlen_workspace(args, &req);
+    if (st != HG_OK) return st;
+    return launch_dit_attn_varlen_cuda(args, stream);
+}
+
+static int32_t b200_ulysses_pack_qkv_workspace(const hg_ulysses_pack_qkv_args_t* args, size_t* out_bytes) {
+    if (!args || !out_bytes) return failf(HG_ERR_INVALID, "ulysses_pack_qkv_workspace: null pointer");
+    if (!args->q || !args->k || !args->v || !args->packed_out || args->world_size <= 0) {
+        return failf(HG_ERR_INVALID, "ulysses_pack_qkv_workspace: invalid argument");
+    }
+    if (args->q->ndim != 3 || args->k->ndim != 3 || args->v->ndim != 3 ||
+        args->k->shape[0] != args->q->shape[0] || args->k->shape[1] != args->q->shape[1] ||
+        args->k->shape[2] != args->q->shape[2] ||
+        args->v->shape[0] != args->q->shape[0] || args->v->shape[1] != args->q->shape[1] ||
+        args->v->shape[2] != args->q->shape[2] ||
+        (args->q->shape[1] % args->world_size) != 0) {
+        return failf(HG_ERR_SHAPE, "ulysses_pack_qkv_workspace: shape mismatch");
+    }
+    if (args->q->dtype != HG_BF16 || args->k->dtype != HG_BF16 ||
+        args->v->dtype != HG_BF16 || args->packed_out->dtype != HG_BF16) {
+        return failf(HG_ERR_UNSUPPORTED, "ulysses_pack_qkv_workspace: expects BF16");
+    }
+    *out_bytes = 0;
+    return HG_OK;
+}
+
+static int32_t b200_ulysses_pack_qkv(const hg_ulysses_pack_qkv_args_t* args,
+                                     void* workspace, size_t workspace_bytes, void* stream) {
+    (void)workspace;
+    (void)workspace_bytes;
+    size_t req = 0;
+    int32_t st = b200_ulysses_pack_qkv_workspace(args, &req);
+    if (st != HG_OK) return st;
+    return launch_ulysses_pack_qkv_cuda(args, stream);
+}
+
+static int32_t b200_ulysses_merge_heads_workspace(const hg_ulysses_merge_heads_args_t* args, size_t* out_bytes) {
+    if (!args || !out_bytes) return failf(HG_ERR_INVALID, "ulysses_merge_heads_workspace: null pointer");
+    if (!args->recv_buf || !args->out || args->world_size <= 0) {
+        return failf(HG_ERR_INVALID, "ulysses_merge_heads_workspace: invalid argument");
+    }
+    if (args->recv_buf->ndim != 4 || args->out->ndim != 3 ||
+        args->recv_buf->shape[0] != args->world_size ||
+        args->out->shape[0] != args->recv_buf->shape[1] ||
+        args->out->shape[1] != args->recv_buf->shape[0] * args->recv_buf->shape[2] ||
+        args->out->shape[2] != args->recv_buf->shape[3]) {
+        return failf(HG_ERR_SHAPE, "ulysses_merge_heads_workspace: shape mismatch");
+    }
+    if (args->recv_buf->dtype != HG_BF16 || args->out->dtype != HG_BF16) {
+        return failf(HG_ERR_UNSUPPORTED, "ulysses_merge_heads_workspace: expects BF16");
+    }
+    *out_bytes = 0;
+    return HG_OK;
+}
+
+static int32_t b200_ulysses_merge_heads(const hg_ulysses_merge_heads_args_t* args,
+                                        void* workspace, size_t workspace_bytes, void* stream) {
+    (void)workspace;
+    (void)workspace_bytes;
+    size_t req = 0;
+    int32_t st = b200_ulysses_merge_heads_workspace(args, &req);
+    if (st != HG_OK) return st;
+    return launch_ulysses_merge_heads_cuda(args, stream);
+}
+
+static int32_t b200_swiglu_quant_workspace(const hg_swiglu_quant_args_t* args, size_t* out_bytes) {
+    if (!args || !out_bytes) return failf(HG_ERR_INVALID, "swiglu_quant_workspace: null pointer");
+    if (!args->gate_up || !args->out) return failf(HG_ERR_INVALID, "swiglu_quant_workspace: null tensor");
+    if (args->gate_up->ndim != 2 || args->out->ndim != 2 ||
+        args->out->shape[0] != args->gate_up->shape[0] ||
+        args->gate_up->shape[1] != 2 * args->out->shape[1]) {
+        return failf(HG_ERR_SHAPE, "swiglu_quant_workspace: shape mismatch");
+    }
+    if (args->gate_up->dtype != HG_BF16) {
+        return failf(HG_ERR_UNSUPPORTED, "swiglu_quant_workspace: gate_up must be BF16");
+    }
+    if (args->out->dtype == HG_FP8_E4M3) {
+        if (!args->out_scale || args->out_scale->dtype != HG_UE8M0 || args->group_size != 32 ||
+            (args->out->shape[1] % 32) != 0) {
+            return failf(HG_ERR_SHAPE, "swiglu_quant_workspace: FP8 requires UE8M0 scale and group_size=32");
+        }
+    } else if (args->out->dtype != HG_BF16) {
+        return failf(HG_ERR_UNSUPPORTED, "swiglu_quant_workspace: out must be BF16 or FP8_E4M3");
+    }
+    *out_bytes = 0;
+    return HG_OK;
+}
+
+static int32_t b200_swiglu_quant(const hg_swiglu_quant_args_t* args,
+                                 void* workspace, size_t workspace_bytes, void* stream) {
+    (void)workspace;
+    (void)workspace_bytes;
+    size_t req = 0;
+    int32_t st = b200_swiglu_quant_workspace(args, &req);
+    if (st != HG_OK) return st;
+    return launch_swiglu_quant_cuda(args, stream);
+}
+
+static int32_t b200_temporal_groupnorm_silu_workspace(const hg_temporal_groupnorm_silu_args_t* args, size_t* out_bytes) {
+    if (!args || !out_bytes) return failf(HG_ERR_INVALID, "temporal_groupnorm_silu_workspace: null pointer");
+    if (!args->x || !args->out) return failf(HG_ERR_INVALID, "temporal_groupnorm_silu_workspace: null tensor");
+    if (args->x->ndim != 3 || args->out->ndim != 3 || args->num_groups <= 0 ||
+        args->out->shape[0] != args->x->shape[0] || args->out->shape[1] != args->x->shape[1] ||
+        args->out->shape[2] != args->x->shape[2] || (args->x->shape[1] % args->num_groups) != 0) {
+        return failf(HG_ERR_SHAPE, "temporal_groupnorm_silu_workspace: shape or group mismatch");
+    }
+    if ((args->x->dtype != HG_F32 && args->x->dtype != HG_BF16) || args->out->dtype != args->x->dtype) {
+        return failf(HG_ERR_UNSUPPORTED, "temporal_groupnorm_silu_workspace: expects matching F32 or BF16");
+    }
+    *out_bytes = 0;
+    return HG_OK;
+}
+
+static int32_t b200_temporal_groupnorm_silu(const hg_temporal_groupnorm_silu_args_t* args,
+                                            void* workspace, size_t workspace_bytes, void* stream) {
+    (void)workspace;
+    (void)workspace_bytes;
+    size_t req = 0;
+    int32_t st = b200_temporal_groupnorm_silu_workspace(args, &req);
+    if (st != HG_OK) return st;
+    return launch_temporal_groupnorm_silu_cuda(args, stream);
+}
+
+/* ========================================================================= *
  * Unified Vtable (All 5 Phase 0 Primitives + All 10 Phase 1 Operators)
  * ========================================================================= */
 
@@ -1897,6 +2163,25 @@ static const hg_vtable_t kB200Vtable = {
     .vision_rope_2d = b200_vision_rope_2d,
     .vision_attn_varlen_workspace = b200_vision_attn_varlen_workspace,
     .vision_attn_varlen = b200_vision_attn_varlen,
+
+    .adaln_modulate_workspace = b200_adaln_modulate_workspace,
+    .adaln_modulate = b200_adaln_modulate,
+    .adaln_gate_residual_workspace = b200_adaln_gate_residual_workspace,
+    .adaln_gate_residual = b200_adaln_gate_residual,
+    .qknorm_rope_3d_workspace = b200_qknorm_rope_3d_workspace,
+    .qknorm_rope_3d = b200_qknorm_rope_3d,
+    .dit_attn_varlen_workspace = b200_dit_attn_varlen_workspace,
+    .dit_attn_varlen = b200_dit_attn_varlen,
+    .ulysses_pack_qkv_workspace = b200_ulysses_pack_qkv_workspace,
+    .ulysses_pack_qkv = b200_ulysses_pack_qkv,
+    .ulysses_a2a_workspace = b200_ulysses_a2a_workspace,
+    .ulysses_a2a = b200_ulysses_a2a,
+    .ulysses_merge_heads_workspace = b200_ulysses_merge_heads_workspace,
+    .ulysses_merge_heads = b200_ulysses_merge_heads,
+    .swiglu_quant_workspace = b200_swiglu_quant_workspace,
+    .swiglu_quant = b200_swiglu_quant,
+    .temporal_groupnorm_silu_workspace = b200_temporal_groupnorm_silu_workspace,
+    .temporal_groupnorm_silu = b200_temporal_groupnorm_silu,
 };
 
 }  // namespace hg_b200

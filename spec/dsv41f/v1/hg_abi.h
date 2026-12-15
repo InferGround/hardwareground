@@ -336,6 +336,101 @@ typedef struct hg_vision_attn_args_t {
     int32_t            is_causal;     /* 0 = non-causal (dsv41f ViT) */
 } hg_vision_attn_args_t;
 
+/* OP-C4a: Multimodal AdaLN-Zero Fused RMSNorm + Indexed Scale/Shift (mxh3 DiT) */
+typedef struct hg_adaln_modulate_args_t {
+    const hg_tensor_t* x;                /* [rows, H] BF16 */
+    const hg_tensor_t* weight;           /* Optional [H] BF16 (NULL = unit ones) */
+    const hg_tensor_t* mod_table;        /* [num_mod_rows, mod_stride] BF16 (e.g. 6*H or 2*H) */
+    const hg_tensor_t* indices;          /* [rows] I32 in [0, num_mod_rows) */
+    hg_tensor_t*       out;              /* [rows, H] BF16 */
+    int64_t            shift_col_offset; /* Column offset of shift slice in mod_table */
+    int64_t            scale_col_offset; /* Column offset of scale slice in mod_table */
+    float              eps;              /* RMSNorm epsilon (1e-5 for mxh3 DiT) */
+    int32_t            do_rmsnorm;       /* 1 = RMSNorm + modulate, 0 = modulate only */
+} hg_adaln_modulate_args_t;
+
+/* OP-C4b: Multimodal AdaLN-Zero Indexed Gate-Residual (mxh3 DiT) */
+typedef struct hg_adaln_gate_residual_args_t {
+    const hg_tensor_t* residual;        /* [rows, H] BF16 */
+    const hg_tensor_t* other;           /* [rows, H] BF16 (sublayer output) */
+    const hg_tensor_t* mod_table;       /* [num_mod_rows, mod_stride] BF16 */
+    const hg_tensor_t* indices;         /* [rows] I32 in [0, num_mod_rows) */
+    hg_tensor_t*       out;             /* [rows, H] BF16 (may alias residual) */
+    int64_t            gate_col_offset; /* Column offset of gate slice in mod_table */
+} hg_adaln_gate_residual_args_t;
+
+/* OP-C5: Fused Per-Head QK-RMSNorm + Partial 3D Axial NeoX RoPE (mxh3 DiT / ViT3D VAE) */
+typedef struct hg_qknorm_rope_3d_args_t {
+    const hg_tensor_t* q;             /* [tokens, n_heads_q, head_dim] BF16 (arbitrary row/head stride) */
+    const hg_tensor_t* k;             /* [tokens, n_heads_kv, head_dim] BF16 (arbitrary row/head stride) */
+    const hg_tensor_t* q_weight;      /* Optional [head_dim] BF16 (NULL = unit ones) */
+    const hg_tensor_t* k_weight;      /* Optional [head_dim] BF16 (NULL = unit ones) */
+    const hg_tensor_t* cos_sin_cache; /* [max_pos, rot_dim] BF16 ([cos(0..half) | sin(0..half)]) */
+    const hg_tensor_t* positions;     /* [tokens] I32 row index into cos_sin_cache */
+    hg_tensor_t*       q_out;         /* [tokens, n_heads_q, head_dim] BF16 (may alias q) */
+    hg_tensor_t*       k_out;         /* [tokens, n_heads_kv, head_dim] BF16 (may alias k) */
+    int32_t            rot_dim;       /* Rotated prefix dim (96 for DiT D=128, 48 for VAE D=64) */
+    float              eps;           /* Per-head RMSNorm epsilon (1e-5 for mxh3) */
+} hg_qknorm_rope_3d_args_t;
+
+/* OP-C6: Bidirectional / Causal Packed Varlen Attention (D=128/64, BF16 & FP8-E4M3, GQA) */
+typedef struct hg_dit_attn_varlen_args_t {
+    const hg_tensor_t* q;             /* [total_tokens, n_heads_q, head_dim] BF16 or FP8_E4M3 */
+    const hg_tensor_t* k;             /* [total_tokens, n_heads_kv, head_dim] BF16 or FP8_E4M3 */
+    const hg_tensor_t* v;             /* [total_tokens, n_heads_kv, head_dim] BF16 or FP8_E4M3 */
+    const hg_tensor_t* cu_seqlens;    /* [num_segs + 1] I32 (monotone, 0..total_tokens) */
+    hg_tensor_t*       out;           /* [total_tokens, n_heads_q, head_dim] BF16 */
+    float              softmax_scale; /* head_dim^-0.5 */
+    float              descale_q;     /* Per-tensor Q descale when dtype == HG_FP8_E4M3 (else 1.0) */
+    float              descale_k;     /* Per-tensor K descale when dtype == HG_FP8_E4M3 (else 1.0) */
+    float              descale_v;     /* Per-tensor V descale when dtype == HG_FP8_E4M3 (else 1.0) */
+    int32_t            is_causal;     /* 0 = bidirectional (DiT/VAE), 1 = causal (Qwen3-VL text) */
+} hg_dit_attn_varlen_args_t;
+
+/* OP-C7a: Ulysses SP Destination-Major QKV Pack */
+typedef struct hg_ulysses_pack_qkv_args_t {
+    const hg_tensor_t* q;          /* [local_rows, n_heads, head_dim] BF16 (strided OK) */
+    const hg_tensor_t* k;          /* [local_rows, n_heads, head_dim] BF16 (strided OK) */
+    const hg_tensor_t* v;          /* [local_rows, n_heads, head_dim] BF16 (strided OK) */
+    hg_tensor_t*       packed_out; /* [world_size, local_rows, n_heads/world_size, 3, head_dim] BF16 (or flat 2D) */
+    int32_t            world_size; /* Sequence-parallel degree (e.g. 8) */
+} hg_ulysses_pack_qkv_args_t;
+
+/* OP-C7b: Ulysses SP Equal-Split NVLink All-to-All */
+typedef struct hg_ulysses_a2a_args_t {
+    hg_ep_handle_t     ep_handle;  /* Multi-rank NVLink IPC handle from ep_create */
+    const hg_tensor_t* send_buf;   /* [world_size, chunk_elems] BF16 */
+    hg_tensor_t*       recv_buf;   /* [world_size, chunk_elems] BF16 */
+    int32_t            world_size; /* Number of participating ranks */
+} hg_ulysses_a2a_args_t;
+
+/* OP-C7c: Ulysses SP Head-Merge Relayout */
+typedef struct hg_ulysses_merge_heads_args_t {
+    const hg_tensor_t* recv_buf;   /* [world_size, local_rows, h_local, head_dim] BF16 */
+    hg_tensor_t*       out;        /* [local_rows, world_size * h_local, head_dim] BF16 */
+    int32_t            world_size; /* Sequence-parallel degree */
+} hg_ulysses_merge_heads_args_t;
+
+/* OP-C8: Dense Fused SwiGLU + Optional MXFP8 Block-32 Quantization (SWIZZLE_32_4_4) */
+typedef struct hg_swiglu_quant_args_t {
+    const hg_tensor_t* gate_up;        /* [rows, 2 * ffn_dim] BF16 ([gate | up]) */
+    hg_tensor_t*       out;            /* [rows, ffn_dim] BF16 or FP8_E4M3 */
+    hg_tensor_t*       out_scale;      /* Optional UE8M0 when out is FP8_E4M3 */
+    int32_t            group_size;     /* 32 for MXFP8 */
+    int32_t            swizzle_32_4_4; /* 0 = row-major [rows, ffn/32], 1 = cuBLASLt SWIZZLE_32_4_4 */
+} hg_swiglu_quant_args_t;
+
+/* OP-C9: Video VAE Temporal-Isolated GroupNorm + Optional SiLU */
+typedef struct hg_temporal_groupnorm_silu_args_t {
+    const hg_tensor_t* x;          /* [T, C, spatial] F32 or BF16 */
+    const hg_tensor_t* weight;     /* Optional [C] F32 */
+    const hg_tensor_t* bias;       /* Optional [C] F32 */
+    hg_tensor_t*       out;        /* [T, C, spatial] same dtype as x */
+    int32_t            num_groups; /* 32 for mxh3 Video VAE Encoder */
+    float              eps;        /* 1e-6 for mxh3 Video VAE Encoder */
+    int32_t            do_silu;    /* 1 = fused GroupNorm+SiLU, 0 = GroupNorm only */
+} hg_temporal_groupnorm_silu_args_t;
+
 /* Unified plugin virtual table. Unimplemented optional entries must be NULL. */
 typedef struct hg_vtable_t {
     uint32_t abi_version;
@@ -470,6 +565,37 @@ typedef struct hg_vtable_t {
     int32_t (*vision_rope_2d)(const hg_vision_rope_2d_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
     int32_t (*vision_attn_varlen_workspace)(const hg_vision_attn_args_t* args, size_t* out_bytes);
     int32_t (*vision_attn_varlen)(const hg_vision_attn_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+
+    /* Phase 2 Video Model Extension Slots (OP-C4..C9; may be NULL for LLM-only backends) */
+    /* OP-C4: Multimodal AdaLN-Zero Modulate & Gate-Residual */
+    int32_t (*adaln_modulate_workspace)(const hg_adaln_modulate_args_t* args, size_t* out_bytes);
+    int32_t (*adaln_modulate)(const hg_adaln_modulate_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+    int32_t (*adaln_gate_residual_workspace)(const hg_adaln_gate_residual_args_t* args, size_t* out_bytes);
+    int32_t (*adaln_gate_residual)(const hg_adaln_gate_residual_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+
+    /* OP-C5: Fused Per-Head QK-RMSNorm + Partial 3D Axial RoPE */
+    int32_t (*qknorm_rope_3d_workspace)(const hg_qknorm_rope_3d_args_t* args, size_t* out_bytes);
+    int32_t (*qknorm_rope_3d)(const hg_qknorm_rope_3d_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+
+    /* OP-C6: Bidirectional / Causal Packed Varlen Attention (D=128/64, BF16/FP8, GQA) */
+    int32_t (*dit_attn_varlen_workspace)(const hg_dit_attn_varlen_args_t* args, size_t* out_bytes);
+    int32_t (*dit_attn_varlen)(const hg_dit_attn_varlen_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+
+    /* OP-C7: Ulysses Sequence-Parallel Pack, All-to-All & Head Merge */
+    int32_t (*ulysses_pack_qkv_workspace)(const hg_ulysses_pack_qkv_args_t* args, size_t* out_bytes);
+    int32_t (*ulysses_pack_qkv)(const hg_ulysses_pack_qkv_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+    int32_t (*ulysses_a2a_workspace)(const hg_ulysses_a2a_args_t* args, size_t* out_bytes);
+    int32_t (*ulysses_a2a)(const hg_ulysses_a2a_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+    int32_t (*ulysses_merge_heads_workspace)(const hg_ulysses_merge_heads_args_t* args, size_t* out_bytes);
+    int32_t (*ulysses_merge_heads)(const hg_ulysses_merge_heads_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+
+    /* OP-C8: Dense Fused SwiGLU + Optional MXFP8 Quantization */
+    int32_t (*swiglu_quant_workspace)(const hg_swiglu_quant_args_t* args, size_t* out_bytes);
+    int32_t (*swiglu_quant)(const hg_swiglu_quant_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+
+    /* OP-C9: Video VAE Temporal-Isolated GroupNorm + SiLU */
+    int32_t (*temporal_groupnorm_silu_workspace)(const hg_temporal_groupnorm_silu_args_t* args, size_t* out_bytes);
+    int32_t (*temporal_groupnorm_silu)(const hg_temporal_groupnorm_silu_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
 } hg_vtable_t;
 
 /* Single mandatory exported entrypoint for any HardwareGround backend DSO. */

@@ -119,6 +119,7 @@ struct EpContext {
     int32_t timeout_ms = 30000;
     int64_t dispatch_epoch = 0;
     int64_t combine_epoch = 0;
+    int64_t ulysses_epoch = 0;
 
     /* Device IPC staging buffer and peer mappings. */
     void* d_ipc_base = nullptr;
@@ -844,6 +845,169 @@ int32_t b200_ep_combine(hg_ep_handle_t handle, const hg_tensor_t* expert_out,
             std::vector<uint8_t> raw;
             if (!read_file_when_ready(dp, ctx->timeout_ms, &raw)) {
                 return failf(HG_ERR_BACKEND, "ep_combine: timeout on completion barrier rank %d", r);
+            }
+        }
+    }
+    return HG_OK;
+}
+
+/* ========================================================================= *
+ * OP-C7b: Ulysses SP Equal-Split NVLink P2P All-to-All (Zero NCCL)
+ * ========================================================================= */
+
+__global__ void ulysses_p2p_gather_kernel(
+    float* const* __restrict__ peer_bases,
+    uint16_t* __restrict__ recv_dst,
+    int32_t my_rank,
+    int32_t num_ranks,
+    int64_t chunk_elems_total,
+    int64_t slice_offset_elems,
+    int64_t slice_elems) {
+    const int64_t peer = static_cast<int64_t>(blockIdx.y);
+    if (peer >= num_ranks) return;
+
+    const uint16_t* peer_base = reinterpret_cast<const uint16_t*>(peer_bases[peer]);
+    const uint16_t* src = peer_base + static_cast<int64_t>(my_rank) * slice_elems;
+    uint16_t* dst = recv_dst + peer * chunk_elems_total + slice_offset_elems;
+
+    if (((slice_elems & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u)) {
+        const int64_t vn = slice_elems >> 3;
+        for (int64_t vi = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             vi < vn;
+             vi += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+            reinterpret_cast<uint4*>(dst)[vi] = reinterpret_cast<const uint4*>(src)[vi];
+        }
+    } else {
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < slice_elems;
+             i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+int32_t b200_ulysses_a2a_workspace(const hg_ulysses_a2a_args_t* args, size_t* out_bytes) {
+    if (!args || !out_bytes) {
+        return failf(HG_ERR_INVALID, "ulysses_a2a_workspace: null pointer");
+    }
+    if (!args->send_buf || !args->recv_buf || args->world_size <= 0) {
+        return failf(HG_ERR_INVALID, "ulysses_a2a_workspace: invalid buffer or world_size");
+    }
+    if (args->send_buf->ndim != 2 || args->recv_buf->ndim != 2 ||
+        args->send_buf->shape[0] != args->world_size ||
+        args->recv_buf->shape[0] != args->world_size ||
+        args->send_buf->shape[1] != args->recv_buf->shape[1]) {
+        return failf(HG_ERR_SHAPE, "ulysses_a2a_workspace: shape mismatch");
+    }
+    if (args->send_buf->dtype != HG_BF16 || args->recv_buf->dtype != HG_BF16) {
+        return failf(HG_ERR_UNSUPPORTED, "ulysses_a2a_workspace: expects BF16");
+    }
+    *out_bytes = 0;
+    return HG_OK;
+}
+
+int32_t b200_ulysses_a2a(const hg_ulysses_a2a_args_t* args,
+                         void* workspace, size_t workspace_bytes, void* stream) {
+    (void)workspace;
+    (void)workspace_bytes;
+    size_t req = 0;
+    int32_t st = b200_ulysses_a2a_workspace(args, &req);
+    if (st != HG_OK) return st;
+
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const int64_t chunk_elems = args->send_buf->shape[1];
+    if (args->world_size == 1) {
+        const size_t bytes = static_cast<size_t>(chunk_elems) * sizeof(uint16_t);
+        cudaError_t err = cudaMemcpyAsync(args->recv_buf->data, args->send_buf->data,
+                                          bytes, cudaMemcpyDeviceToDevice, cs);
+        if (err != cudaSuccess) {
+            return failf(HG_ERR_BACKEND, "ulysses_a2a(w=1) memcpy failed: %s", cudaGetErrorString(err));
+        }
+        return HG_OK;
+    }
+
+    if (!args->ep_handle) {
+        return failf(HG_ERR_INVALID, "ulysses_a2a: ep_handle is null for world_size > 1");
+    }
+    auto* ctx = reinterpret_cast<EpContext*>(args->ep_handle);
+    if (ctx->num_ranks != args->world_size) {
+        return failf(HG_ERR_SHAPE, "ulysses_a2a: ep_handle num_ranks=%d != world_size=%d",
+                     ctx->num_ranks, args->world_size);
+    }
+
+    const int64_t max_slice_elems =
+        static_cast<int64_t>(ctx->ipc_total_bytes / (static_cast<size_t>(ctx->num_ranks) * sizeof(uint16_t))) & ~7LL;
+    if (max_slice_elems <= 0) {
+        return failf(HG_ERR_BACKEND, "ulysses_a2a: IPC staging buffer too small");
+    }
+
+    const uint16_t* send_u16 = static_cast<const uint16_t*>(args->send_buf->data);
+    uint16_t* recv_u16 = static_cast<uint16_t*>(args->recv_buf->data);
+    uint16_t* my_stage = static_cast<uint16_t*>(ctx->d_ipc_base);
+
+    for (int64_t off = 0; off < chunk_elems; off += max_slice_elems) {
+        const int64_t slice = std::min(max_slice_elems, chunk_elems - off);
+        const int64_t epoch = ctx->ulysses_epoch++;
+
+        /* 1. Stage this rank's outgoing slices [w, slice] into d_ipc_base. */
+        for (int32_t w = 0; w < ctx->num_ranks; ++w) {
+            cudaError_t err = cudaMemcpyAsync(
+                my_stage + static_cast<int64_t>(w) * slice,
+                send_u16 + static_cast<int64_t>(w) * chunk_elems + off,
+                static_cast<size_t>(slice) * sizeof(uint16_t),
+                cudaMemcpyDeviceToDevice, cs);
+            if (err != cudaSuccess) {
+                return failf(HG_ERR_BACKEND, "ulysses_a2a stage copy failed: %s", cudaGetErrorString(err));
+            }
+        }
+        cudaError_t err = cudaStreamSynchronize(cs);
+        if (err != cudaSuccess) {
+            return failf(HG_ERR_BACKEND, "ulysses_a2a stage sync failed: %s", cudaGetErrorString(err));
+        }
+
+        /* 2. Ready barrier across all ranks. */
+        uint32_t flag = 1u;
+        std::string rdy_mine = ctx->session_dir + "/ul_rdy_" + std::to_string(epoch) +
+                               "_r" + std::to_string(ctx->rank) + ".bin";
+        if (!write_file_atomic(rdy_mine, &flag, sizeof(flag))) {
+            return failf(HG_ERR_BACKEND, "ulysses_a2a: failed writing ready marker");
+        }
+        ctx->created_files.push_back(rdy_mine);
+        for (int32_t r = 0; r < ctx->num_ranks; ++r) {
+            std::string rp = ctx->session_dir + "/ul_rdy_" + std::to_string(epoch) +
+                             "_r" + std::to_string(r) + ".bin";
+            std::vector<uint8_t> raw;
+            if (!read_file_when_ready(rp, ctx->timeout_ms, &raw)) {
+                return failf(HG_ERR_BACKEND, "ulysses_a2a: timeout waiting ready rank %d", r);
+            }
+        }
+
+        /* 3. NVLink P2P gather from all peers into recv_buf. */
+        const int threads = 256;
+        unsigned int bx = static_cast<unsigned int>(((slice + 7) / 8 + threads - 1) / threads);
+        if (bx == 0) bx = 1;
+        if (bx > 256u) bx = 256u;
+        dim3 grid(bx, static_cast<unsigned int>(ctx->num_ranks), 1);
+        ulysses_p2p_gather_kernel<<<grid, threads, 0, cs>>>(
+            ctx->d_peer_send_ptrs, recv_u16, ctx->rank, ctx->num_ranks, chunk_elems, off, slice);
+        err = cudaStreamSynchronize(cs);
+        if (err != cudaSuccess) {
+            return failf(HG_ERR_BACKEND, "ulysses_a2a P2P gather failed: %s", cudaGetErrorString(err));
+        }
+
+        /* 4. Done barrier before next slice overwrites d_ipc_base. */
+        std::string done_mine = ctx->session_dir + "/ul_done_" + std::to_string(epoch) +
+                                "_r" + std::to_string(ctx->rank) + ".bin";
+        write_file_atomic(done_mine, &flag, sizeof(flag));
+        ctx->created_files.push_back(done_mine);
+        for (int32_t r = 0; r < ctx->num_ranks; ++r) {
+            std::string dp = ctx->session_dir + "/ul_done_" + std::to_string(epoch) +
+                             "_r" + std::to_string(r) + ".bin";
+            std::vector<uint8_t> raw;
+            if (!read_file_when_ready(dp, ctx->timeout_ms, &raw)) {
+                return failf(HG_ERR_BACKEND, "ulysses_a2a: timeout waiting done rank %d", r);
             }
         }
     }

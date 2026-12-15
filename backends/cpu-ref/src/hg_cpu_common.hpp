@@ -267,4 +267,29 @@ int32_t cpu_vision_rope_2d(const hg_vision_rope_2d_args_t* args, void* workspace
 int32_t cpu_vision_attn_varlen_workspace(const hg_vision_attn_args_t* args, size_t* out_bytes);
 int32_t cpu_vision_attn_varlen(const hg_vision_attn_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
 
+/* Group C Video Extensions (hg_cpu_ops_video.cpp) */
+int32_t cpu_adaln_modulate_workspace(const hg_adaln_modulate_args_t* args, size_t* out_bytes);
+int32_t cpu_adaln_modulate(const hg_adaln_modulate_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+int32_t cpu_adaln_gate_residual_workspace(const hg_adaln_gate_residual_args_t* args, size_t* out_bytes);
+int32_t cpu_adaln_gate_residual(const hg_adaln_gate_residual_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+
+int32_t cpu_qknorm_rope_3d_workspace(const hg_qknorm_rope_3d_args_t* args, size_t* out_bytes);
+int32_t cpu_qknorm_rope_3d(const hg_qknorm_rope_3d_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+
+int32_t cpu_dit_attn_varlen_workspace(const hg_dit_attn_varlen_args_t* args, size_t* out_bytes);
+int32_t cpu_dit_attn_varlen(const hg_dit_attn_varlen_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+
+int32_t cpu_ulysses_pack_qkv_workspace(const hg_ulysses_pack_qkv_args_t* args, size_t* out_bytes);
+int32_t cpu_ulysses_pack_qkv(const hg_ulysses_pack_qkv_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+int32_t cpu_ulysses_a2a_workspace(const hg_ulysses_a2a_args_t* args, size_t* out_bytes);
+int32_t cpu_ulysses_a2a(const hg_ulysses_a2a_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+int32_t cpu_ulysses_merge_heads_workspace(const hg_ulysses_merge_heads_args_t* args, size_t* out_bytes);
+int32_t cpu_ulysses_merge_heads(const hg_ulysses_merge_heads_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+
+int32_t cpu_swiglu_quant_workspace(const hg_swiglu_quant_args_t* args, size_t* out_bytes);
+int32_t cpu_swiglu_quant(const hg_swiglu_quant_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+
+int32_t cpu_temporal_groupnorm_silu_workspace(const hg_temporal_groupnorm_silu_args_t* args, size_t* out_bytes);
+int32_t cpu_temporal_groupnorm_silu(const hg_temporal_groupnorm_silu_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+
 }  // namespace hg_cpu
