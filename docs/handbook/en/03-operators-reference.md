@@ -1,6 +1,6 @@
 # Chapter 3: Complete Reference for All 24 Primitives & Operators
 
-> [中文版 (Chinese)](../03-operators-reference.md) | **English** | [Handbook Index](README.md)
+> **English** | [中文版](../03-operators-reference.md) | [Handbook Index](README.md)
 >
 > Your desk reference for every primitive and operator in `hg_abi.h`: **intuition, exact mathematical definition, tensor layout rules, common pitfalls, and Roofline tuning techniques**.  
 > The executable ground truth for every formula lives in [`backends/cpu-ref/src/`](../../../backends/cpu-ref/src/).

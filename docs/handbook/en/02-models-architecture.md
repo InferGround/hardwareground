@@ -1,6 +1,6 @@
 # Chapter 2: Target Model Architectures & Dataflows
 
-> [中文版 (Chinese)](../02-models-architecture.md) | **English** | [Handbook Index](README.md)
+> **English** | [中文版](../02-models-architecture.md) | [Handbook Index](README.md)
 >
 > This chapter breaks down all four frontier models covered by `HardwareGround` to the operator level so you can see exactly **where every operator sits in the computation graph, what tensor shapes flow in and out, and why every detail matters**.
 

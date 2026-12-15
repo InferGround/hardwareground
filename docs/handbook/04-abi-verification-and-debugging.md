@@ -1,6 +1,6 @@
 # 第 4 章：C99 ABI 接入、三道门验收与排错手册
 
-> **中文版** | [English Edition](en/04-abi-verification-and-debugging.md) | [手册总目录](README.md)
+> [English](en/04-abi-verification-and-debugging.md) | **中文版** | [手册总目录](README.md)
 >
 > 本章手把手带你跑通从“空白动态库”到“拿到官方认证成绩单”的全流程，并汇总了 **12 类真实开发与验收踩坑的排查方案**，帮你把调试时间从数天缩短到数分钟。
 

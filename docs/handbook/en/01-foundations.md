@@ -1,6 +1,6 @@
 # Chapter 1: LLM & Video Model Foundations (From Scratch)
 
-> [中文版 (Chinese)](../01-foundations.md) | **English** | [Handbook Index](README.md)
+> **English** | [中文版](../01-foundations.md) | [Handbook Index](README.md)
 >
 > This chapter explains how modern frontier LLMs and video diffusion transformers execute from a **hardware engineer's perspective** (matrix math, byte movement, cache locality, and synchronization), giving you the intuition behind every operator in HardwareGround.
 

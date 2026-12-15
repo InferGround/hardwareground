@@ -1,6 +1,6 @@
 # HardwareGround（硬件厂商可执行算子契约与自动化认证套件）
 
-[English README](README.md) | [**合作伙伴完整技术手册（中文）**](docs/handbook/README.md) | [**Partner Technical Handbook (EN)**](docs/handbook/en/README.md) | [30 分钟快速接入指南](docs/VENDOR_ONBOARDING.md) | [8×B200 标杆成绩单](reports/b200-dsv41f-v1.md)
+[English README](README.md) | [**Partner Technical Handbook (EN)**](docs/handbook/en/README.md) | [**合作伙伴完整技术手册（中文）**](docs/handbook/README.md) | [30 分钟快速接入指南](docs/VENDOR_ONBOARDING.md) | [8×B200 标杆成绩单](reports/b200-dsv41f-v1.md)
 
 `HardwareGround` 是 `InferGround` 生态面向**新硬件 / 国产 AI 芯片厂商**的**可执行算子契约与自动化认证套件（Executable Spec & CTS）**。统一的一套硬件中立**纯 C99 ABI**（`spec/dsv41f/v1/hg_abi.h`）现已覆盖四大前沿模型规格（LLM：`spec/dsv41f/v1`、`spec/glm53/v1`、`spec/hy4/v1`；视频生成 DiT/VAE：`spec/mxh3/v1`），并提供：
 

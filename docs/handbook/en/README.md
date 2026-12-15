@@ -1,6 +1,6 @@
 # HardwareGround Partner Technical Handbook
 
-> [中文版 (Chinese)](../README.md) | **English** | [30-Minute Vendor Quickstart](../../VENDOR_ONBOARDING.md)
+> **English** | [中文版](../README.md) | [30-Minute Vendor Quickstart](../../VENDOR_ONBOARDING.md)
 >
 > **Audience**: AI chip / NPU / GPU partner **kernel engineers, driver & runtime engineers, compiler engineers, and integration / QA engineers**.  
 > **Prerequisites**: Working knowledge of C/C++ and basic hardware concepts (device memory, on-chip SRAM, vector/matrix execution). **No prior background in LLM algorithms or video diffusion math is required.**

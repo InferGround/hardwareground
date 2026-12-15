@@ -1,6 +1,6 @@
 # Chapter 4: ABI Integration, 3-Gate Certification & Troubleshooting Playbook
 
-> [中文版 (Chinese)](../04-abi-verification-and-debugging.md) | **English** | [Handbook Index](README.md)
+> **English** | [中文版](../04-abi-verification-and-debugging.md) | [Handbook Index](README.md)
 >
 > Everything you need to go from a blank vendor `.so` to a certified multi-model scorecard — including **12 real-world debugging recipes** and a guide to fair cross-architecture comparison against our 8×NVIDIA B200 baseline.
 

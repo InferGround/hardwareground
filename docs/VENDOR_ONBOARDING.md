@@ -1,12 +1,12 @@
 # HardwareGround Vendor Onboarding Guide (`dsv41f/v1`)
 
-> **New to LLM / Video DiT models, quantization, or Roofline?** Start with the full [**Partner Technical Handbook (English)**](handbook/en/README.md) / [**合作伙伴完整技术手册（中文）**](handbook/README.md).
+> **New to LLM / Video DiT models, quantization, or Roofline?** Start with the [**Partner Technical Handbook**](handbook/en/README.md) ([中文版](handbook/README.md)).
 
 ---
 
 ## 1. Zero-NDA Architecture & Integration Boundary
 
-HardwareGround isolates all vendor-proprietary kernels, compiler intrinsics, and runtime code behind a **single C99 ABI header** ([spec/dsv41f/v1/hg_abi.h](file:///data/agy/hardwareground/spec/dsv41f/v1/hg_abi.h)):
+HardwareGround isolates all vendor-proprietary kernels, compiler intrinsics, and runtime code behind a **single C99 ABI header** ([`spec/dsv41f/v1/hg_abi.h`](../spec/dsv41f/v1/hg_abi.h)):
 
 - **No Rust changes required**: `hg-verify` loads any `libhg_<vendor>.so` via `dlopen` and resolves a single exported symbol:
   ```c
@@ -67,7 +67,7 @@ Unimplemented vtable slots MUST remain `NULL` (they are reported as `SKIPPED` ra
 2. **`OP-B1` (RMSNorm + Dynamic Block Quantization)**
    - Fused residual add + RMSNorm + block-32/128 quantization.
 3. **`OP-B2`..`OP-B5`** (`kv_norm_rope_write`, `moe_router_gate`, `mhc_pre_mix`/`mhc_post_mix`, `sampling_top2`/`sampling_sample`)
-   - Note: `OP-B4` Sinkhorn-20 uses exact row-softmax + eps on iter 0, followed by 19 alternating row/col normalizations with `+ eps`; check [hg_cpu_ops_b.cpp](file:///data/agy/hardwareground/backends/cpu-ref/src/hg_cpu_ops_b.cpp) for exact math.
+   - Note: `OP-B4` Sinkhorn-20 uses exact row-softmax + eps on iter 0, followed by 19 alternating row/col normalizations with `+ eps`; check [`hg_cpu_ops_b.cpp`](../backends/cpu-ref/src/hg_cpu_ops_b.cpp) for exact math.
 4. **`OP-A2` (MoE Grouped GEMM)**, **`OP-A3` (Sparse MLA Prefill & Decode)**, **`OP-A4` (Sparse Indexer & Candidate Chain)**
    - Must require **zero D2H synchronization** inside hot-path kernels so CUDA/vendor Graph Capture succeeds! Use pre-allocated caller `workspace` (queried via `*_workspace`).
 5. **`OP-A5` (EP8 Dispatch & Combine)**
