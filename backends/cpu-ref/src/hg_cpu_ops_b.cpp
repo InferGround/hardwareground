@@ -775,6 +775,15 @@ static const hg_vtable_t kCpuRefVtable = {
     .sampling_top2 = cpu_sampling_top2,
     .sampling_sample_workspace = cpu_sampling_sample_workspace,
     .sampling_sample = cpu_sampling_sample,
+
+    .engram_gate_workspace = cpu_engram_gate_workspace,
+    .engram_gate = cpu_engram_gate,
+    .draft_confidence_workspace = cpu_draft_confidence_workspace,
+    .draft_confidence = cpu_draft_confidence,
+    .vision_rope_2d_workspace = cpu_vision_rope_2d_workspace,
+    .vision_rope_2d = cpu_vision_rope_2d,
+    .vision_attn_varlen_workspace = cpu_vision_attn_varlen_workspace,
+    .vision_attn_varlen = cpu_vision_attn_varlen,
 };
 
 }  // namespace hg_cpu

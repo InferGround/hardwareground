@@ -989,6 +989,156 @@ fn check_ep8_multiprocess(backend: &LoadedBackend) -> Result<Gate2Entry> {
     })
 }
 
+fn check_engram_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -> Result<Gate2Entry> {
+    let label = "OP-C1_sys";
+    let Some(ws_fn) = backend.vt().engram_gate_workspace else {
+        return Ok(skipped_entry(label, "engram_gate_workspace is NULL (Phase 2)"));
+    };
+    let Some(run_fn) = backend.vt().engram_gate else {
+        return Ok(skipped_entry(label, "engram_gate is NULL (Phase 2)"));
+    };
+    let (tok, hc, h) = if backend.caps.is_reference_cpu != 0 {
+        (4i64, 4i64, 128i64)
+    } else {
+        (32i64, 4i64, spec.meta.hidden_size)
+    };
+    let mut rng = Rng::new(7101);
+    let xb = u16_slice_to_bytes(&(0..(tok * hc * h) as usize).map(|_| rng.next_bf16(-1.0, 1.0)).collect::<Vec<_>>());
+    let kvb = u16_slice_to_bytes(&(0..(tok * (hc + 1) * h) as usize).map(|_| rng.next_bf16(-1.0, 1.0)).collect::<Vec<_>>());
+    let wfb = f32_slice_to_bytes(&(0..(hc * h) as usize).map(|_| rng.next_f32(0.5, 1.5)).collect::<Vec<_>>());
+    let stream = backend.stream_create()?;
+    let x_buf = backend.malloc(xb.len())?;
+    let kv_buf = backend.malloc(kvb.len())?;
+    let wf_buf = backend.malloc(wfb.len())?;
+    let out_buf = backend.malloc(xb.len())?;
+    backend.memcpy_h2d_sync(&x_buf, &xb, &stream)?;
+    backend.memcpy_h2d_sync(&kv_buf, &kvb, &stream)?;
+    backend.memcpy_h2d_sync(&wf_buf, &wfb, &stream)?;
+    backend.zero_device_buf(&out_buf, &stream)?;
+
+    let tx = HgTensor::row_major_3d(x_buf.ptr, tok, hc, h, HG_BF16);
+    let tkv = HgTensor::row_major_3d(kv_buf.ptr, tok, hc + 1, h, HG_BF16);
+    let twf = HgTensor::row_major_2d(wf_buf.ptr, hc, h, HG_F32);
+    let mut tout = HgTensor::row_major_3d(out_buf.ptr, tok, hc, h, HG_BF16);
+    let args = HgEngramGateArgs {
+        hidden: &tx,
+        kv: &tkv,
+        weight_fused: &twf,
+        image_mask: ptr::null(),
+        out: &mut tout,
+        eps: 1e-20,
+        clamp_value: 1e-6,
+    };
+    let mut ws_bytes = 0usize;
+    backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "engram_gate_workspace")?;
+    let ws = backend.malloc(ws_bytes)?;
+    run_sys_compliance_harness(backend, spec, label, &stream, &out_buf, xb.len(), || {
+        backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "engram_gate")
+    })
+}
+
+fn check_draft_conf_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -> Result<Gate2Entry> {
+    let label = "OP-C2_sys";
+    let Some(ws_fn) = backend.vt().draft_confidence_workspace else {
+        return Ok(skipped_entry(label, "draft_confidence_workspace is NULL (Phase 2)"));
+    };
+    let Some(run_fn) = backend.vt().draft_confidence else {
+        return Ok(skipped_entry(label, "draft_confidence is NULL (Phase 2)"));
+    };
+    let (rows, n_embed, mr) = if backend.caps.is_reference_cpu != 0 {
+        (8i64, 128i64, 16i64)
+    } else {
+        (32i64, 2048i64, 64i64)
+    };
+    let mut rng = Rng::new(7201);
+    let x0b = u16_slice_to_bytes(&(0..(rows * n_embed) as usize).map(|_| rng.next_bf16(-0.5, 0.5)).collect::<Vec<_>>());
+    let x1b = u16_slice_to_bytes(&(0..(rows * mr) as usize).map(|_| rng.next_bf16(-0.5, 0.5)).collect::<Vec<_>>());
+    let wb = u16_slice_to_bytes(&(0..(n_embed + mr) as usize).map(|_| rng.next_bf16(-0.2, 0.2)).collect::<Vec<_>>());
+    let stream = backend.stream_create()?;
+    let x0_buf = backend.malloc(x0b.len())?;
+    let x1_buf = backend.malloc(x1b.len())?;
+    let w_buf = backend.malloc(wb.len())?;
+    let out_buf = backend.malloc((rows * 4) as usize)?;
+    backend.memcpy_h2d_sync(&x0_buf, &x0b, &stream)?;
+    backend.memcpy_h2d_sync(&x1_buf, &x1b, &stream)?;
+    backend.memcpy_h2d_sync(&w_buf, &wb, &stream)?;
+    backend.zero_device_buf(&out_buf, &stream)?;
+
+    let tx0 = HgTensor::row_major_2d(x0_buf.ptr, rows, n_embed, HG_BF16);
+    let tx1 = HgTensor::row_major_2d(x1_buf.ptr, rows, mr, HG_BF16);
+    let tw = HgTensor::row_major_1d(w_buf.ptr, n_embed + mr, HG_BF16);
+    let mut tout = HgTensor::row_major_1d(out_buf.ptr, rows, HG_F32);
+    let args = HgDraftConfidenceArgs {
+        x0: &tx0,
+        x1: &tx1,
+        weight: &tw,
+        out: &mut tout,
+        temperature: 1.5,
+        has_markov_emb: 1,
+    };
+    let mut ws_bytes = 0usize;
+    backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "draft_confidence_workspace")?;
+    let ws = backend.malloc(ws_bytes)?;
+    run_sys_compliance_harness(backend, spec, label, &stream, &out_buf, (rows * 4) as usize, || {
+        backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "draft_confidence")
+    })
+}
+
+fn check_vision_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -> Result<Gate2Entry> {
+    let label = "OP-C3_sys";
+    let Some(attn_ws_fn) = backend.vt().vision_attn_varlen_workspace else {
+        return Ok(skipped_entry(label, "vision_attn_varlen_workspace is NULL (Phase 2)"));
+    };
+    let Some(attn_fn) = backend.vt().vision_attn_varlen else {
+        return Ok(skipped_entry(label, "vision_attn_varlen is NULL (Phase 2)"));
+    };
+    let (batch, ppi, nh, hd) = if backend.caps.is_reference_cpu != 0 {
+        (2i64, 16i64, 4i64, 64i64)
+    } else {
+        (2i64, 128i64, 16i64, 64i64)
+    };
+    let total = batch * ppi;
+    let mut rng = Rng::new(7301);
+    let qb = u16_slice_to_bytes(&(0..(total * nh * hd) as usize).map(|_| rng.next_bf16(-0.5, 0.5)).collect::<Vec<_>>());
+    let kb = u16_slice_to_bytes(&(0..(total * nh * hd) as usize).map(|_| rng.next_bf16(-0.5, 0.5)).collect::<Vec<_>>());
+    let vb = u16_slice_to_bytes(&(0..(total * nh * hd) as usize).map(|_| rng.next_bf16(-0.5, 0.5)).collect::<Vec<_>>());
+    let cu: Vec<i32> = (0..=batch).map(|b| (b * ppi) as i32).collect();
+    let cub = i32_slice_to_bytes(&cu);
+
+    let stream = backend.stream_create()?;
+    let q_buf = backend.malloc(qb.len())?;
+    let k_buf = backend.malloc(kb.len())?;
+    let v_buf = backend.malloc(vb.len())?;
+    let cu_buf = backend.malloc(cub.len())?;
+    let out_buf = backend.malloc(qb.len())?;
+    backend.memcpy_h2d_sync(&q_buf, &qb, &stream)?;
+    backend.memcpy_h2d_sync(&k_buf, &kb, &stream)?;
+    backend.memcpy_h2d_sync(&v_buf, &vb, &stream)?;
+    backend.memcpy_h2d_sync(&cu_buf, &cub, &stream)?;
+    backend.zero_device_buf(&out_buf, &stream)?;
+
+    let tq = HgTensor::row_major_3d(q_buf.ptr, total, nh, hd, HG_BF16);
+    let tk = HgTensor::row_major_3d(k_buf.ptr, total, nh, hd, HG_BF16);
+    let tv = HgTensor::row_major_3d(v_buf.ptr, total, nh, hd, HG_BF16);
+    let tcu = HgTensor::row_major_1d(cu_buf.ptr, batch + 1, HG_I32);
+    let mut tout = HgTensor::row_major_3d(out_buf.ptr, total, nh, hd, HG_BF16);
+    let args = HgVisionAttnArgs {
+        q: &tq,
+        k: &tk,
+        v: &tv,
+        cu_seqlens: &tcu,
+        out: &mut tout,
+        softmax_scale: (hd as f32).powf(-0.5),
+        is_causal: 0,
+    };
+    let mut ws_bytes = 0usize;
+    backend.check(unsafe { attn_ws_fn(&args, &mut ws_bytes) }, "vision_attn_varlen_workspace")?;
+    let ws = backend.malloc(ws_bytes)?;
+    run_sys_compliance_harness(backend, spec, label, &stream, &out_buf, qb.len(), || {
+        backend.check(unsafe { attn_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "vision_attn_varlen")
+    })
+}
+
 pub fn run_gate2(
     backend: &LoadedBackend,
     spec: &SpecConfig,
@@ -998,13 +1148,13 @@ pub fn run_gate2(
     let mut entries = Vec::new();
     entries.push(check_ldd(&backend.path, strict_b200)?);
 
-    if ops.contains(&OpId::OpA1) {
+    if ops.contains(&OpId::OpA1) && !spec.op_a1.is_empty() {
         entries.push(check_gemm_system_compliance(backend, spec, false)?);
         if (backend.caps.supported_quants & HG_QUANT_FP8_UE8M0_32X32) != 0 {
             entries.push(check_gemm_system_compliance(backend, spec, true)?);
         }
     }
-    if ops.contains(&OpId::OpA2) {
+    if ops.contains(&OpId::OpA2) && !spec.op_a2.is_empty() {
         entries.push(check_moe_system_compliance(backend, spec, None)?);
         if (backend.caps.supported_quants & HG_QUANT_FP8_UE8M0_32X32) != 0 {
             entries.push(check_moe_system_compliance(backend, spec, Some(false))?);
@@ -1013,29 +1163,38 @@ pub fn run_gate2(
             entries.push(check_moe_system_compliance(backend, spec, Some(true))?);
         }
     }
-    if ops.contains(&OpId::OpA3) {
+    if ops.contains(&OpId::OpA3) && !spec.op_a3.is_empty() {
         entries.push(check_mla_system_compliance(backend, spec)?);
     }
-    if ops.contains(&OpId::OpA4) {
+    if ops.contains(&OpId::OpA4) && !spec.op_a4.is_empty() {
         entries.push(check_indexer_system_compliance(backend, spec)?);
     }
-    if ops.contains(&OpId::OpA5) {
+    if ops.contains(&OpId::OpA5) && !spec.op_a5.is_empty() {
         entries.push(check_ep8_multiprocess(backend)?);
     }
-    if ops.contains(&OpId::OpB1) {
+    if ops.contains(&OpId::OpB1) && !spec.op_b1.is_empty() {
         entries.push(check_rmsnorm_system_compliance(backend, spec)?);
     }
-    if ops.contains(&OpId::OpB2) {
+    if ops.contains(&OpId::OpB2) && !spec.op_b2.is_empty() {
         entries.push(check_kv_norm_system_compliance(backend, spec)?);
     }
-    if ops.contains(&OpId::OpB3) {
+    if ops.contains(&OpId::OpB3) && !spec.op_b3.is_empty() {
         entries.push(check_router_system_compliance(backend, spec)?);
     }
-    if ops.contains(&OpId::OpB4) {
+    if ops.contains(&OpId::OpB4) && !spec.op_b4.is_empty() {
         entries.push(check_mhc_system_compliance(backend, spec)?);
     }
-    if ops.contains(&OpId::OpB5) {
+    if ops.contains(&OpId::OpB5) && !spec.op_b5.is_empty() {
         entries.push(check_sampling_system_compliance(backend, spec)?);
+    }
+    if ops.contains(&OpId::OpC1) && !spec.op_c1.is_empty() {
+        entries.push(check_engram_system_compliance(backend, spec)?);
+    }
+    if ops.contains(&OpId::OpC2) && !spec.op_c2.is_empty() {
+        entries.push(check_draft_conf_system_compliance(backend, spec)?);
+    }
+    if ops.contains(&OpId::OpC3) && !spec.op_c3.is_empty() {
+        entries.push(check_vision_system_compliance(backend, spec)?);
     }
     Ok(entries)
 }

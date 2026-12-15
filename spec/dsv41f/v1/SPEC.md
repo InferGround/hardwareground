@@ -90,6 +90,26 @@ Given `x[M, D]`, `w[D]`, optional `residual[M, D]`, `eps = 1e-20`:
 
 ---
 
+## 3.1 Phase 2 Optional Extension Operators (`OP-C1`..`OP-C3`)
+
+Phase 2 slots are appended at the end of `hg_vtable_t` with backward-compatible zero-padding (`Phase 1` vendor `.so` binaries with shorter `struct_size` or `NULL` slots load cleanly and report `SKIPPED` unless explicitly selected via `--ops`):
+
+### `OP-C1` Engram Gate (`hg_engram_gate_args_t`)
+- Inputs: `x[T, hc_mult, H]` (`HG_BF16`), `k[T, hc_mult, H]` (`HG_BF16`), `v[T, H]` (`HG_BF16`), `weight_fused[hc_mult, H]` (`HG_F32`, pre-multiplied `key_norm_w * q_norm_w`), optional `image_mask[T]` (`HG_I32`).
+- Semantics (per `(t, m)`):
+  - If `image_mask != NULL && image_mask[t] != 0`: `out[t, m, :] = x[t, m, :]` (passthrough).
+  - Else: `rstd_x = rsqrt(mean(x^2) + eps)`, `rstd_k = rsqrt(mean(k^2) + eps)`, `dot = (sum_d x_d * w_d * k_d) * rstd_x * rstd_k * H^(-0.5)`, `signed_val = sqrt(max(|dot|, clamp)) * sign(dot)`, `out[t, m, d] = bf16(x[t, m, d] + sigmoid(signed_val) * v[t, d])`.
+
+### `OP-C2` 3-Layer Draft / DFlash Confidence Head (`hg_draft_confidence_args_t`)
+- Inputs: `x0[N, n_embed]` (`HG_BF16`), optional `x1[N, markov_rank]` (`HG_BF16` when `has_markov_emb != 0`), `weight[n_embed + markov_rank]` (`HG_BF16`).
+- Semantics (per row `i`): `acc = x0[i] . weight[0..n_embed) + (has_markov_emb ? x1[i] . weight[n_embed..n_embed+markov_rank) : 0)`, `out[i] = sigmoid(clamp(acc / temperature, -60.0, 60.0))` in `HG_F32`.
+
+### `OP-C3` Vision Tower (2D NeoX RoPE + Varlen Non-Causal Attention)
+- **`OP-C3a` (`hg_vision_rope_2d_args_t`)**: NeoX split-half 2D rotary (`interleaved = 0`, pairing `(d, d + half)` for `d in [0, half)`), using `cos_sin[pos, 0..half)` and `[half..dim)`, writing zeros for out-of-bounds positions.
+- **`OP-C3b` (`hg_vision_attn_args_t`)**: Non-causal (`is_causal = 0`) varlen multi-head attention over packed sequences delimited by `cu_seqlens[B + 1]` (`HG_I32`), `q/k/v/out[total_tokens, n_heads, head_dim]` (`HG_BF16`), `softmax_scale = head_dim^(-0.5)`.
+
+---
+
 ## 4. Three Automated Acceptance Gates (`hg-verify`)
 
 1. **Gate 1 (Correctness & Negatives & Determinism)**:

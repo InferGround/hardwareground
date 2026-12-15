@@ -255,4 +255,16 @@ int32_t cpu_sampling_top2(const hg_sampling_top2_args_t* args, void* workspace, 
 int32_t cpu_sampling_sample_workspace(const hg_sampling_sample_args_t* args, size_t* out_bytes);
 int32_t cpu_sampling_sample(const hg_sampling_sample_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
 
+/* Group C: Phase 2 Extensions (hg_cpu_ops_c.cpp) */
+int32_t cpu_engram_gate_workspace(const hg_engram_gate_args_t* args, size_t* out_bytes);
+int32_t cpu_engram_gate(const hg_engram_gate_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+
+int32_t cpu_draft_confidence_workspace(const hg_draft_confidence_args_t* args, size_t* out_bytes);
+int32_t cpu_draft_confidence(const hg_draft_confidence_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+
+int32_t cpu_vision_rope_2d_workspace(const hg_vision_rope_2d_args_t* args, size_t* out_bytes);
+int32_t cpu_vision_rope_2d(const hg_vision_rope_2d_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+int32_t cpu_vision_attn_varlen_workspace(const hg_vision_attn_args_t* args, size_t* out_bytes);
+int32_t cpu_vision_attn_varlen(const hg_vision_attn_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+
 }  // namespace hg_cpu

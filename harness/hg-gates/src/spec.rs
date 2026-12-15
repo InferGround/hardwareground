@@ -28,6 +28,12 @@ pub struct SpecConfig {
     pub op_b4: Vec<OpB4Shape>,
     #[serde(default)]
     pub op_b5: Vec<OpB5Shape>,
+    #[serde(default)]
+    pub op_c1: Vec<OpC1Shape>,
+    #[serde(default)]
+    pub op_c2: Vec<OpC2Shape>,
+    #[serde(default)]
+    pub op_c3: Vec<OpC3Shape>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -225,6 +231,44 @@ pub struct OpB5Shape {
     pub profile: String,
     pub batch: i64,
     pub vocab: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpC1Shape {
+    pub name: String,
+    pub phase: String,
+    pub regime: String,
+    pub profile: String,
+    pub tokens: i64,
+    pub hc_mult: i64,
+    pub hidden: i64,
+    #[serde(default)]
+    pub with_image_mask: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpC2Shape {
+    pub name: String,
+    pub phase: String,
+    pub regime: String,
+    pub profile: String,
+    pub rows: i64,
+    pub n_embed: i64,
+    pub markov_rank: i64,
+    #[serde(default)]
+    pub has_markov_emb: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpC3Shape {
+    pub name: String,
+    pub phase: String,
+    pub regime: String,
+    pub profile: String,
+    pub batch: i64,
+    pub patches_per_image: i64,
+    pub n_heads: i64,
+    pub head_dim: i64,
 }
 
 impl SpecConfig {

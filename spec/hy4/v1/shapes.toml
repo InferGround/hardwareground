@@ -1,0 +1,373 @@
+# HardwareGround hy4/v1 Verification Shape Matrix
+# Derived from Hy4-FP8 (DP8 + EP8, 78 layers = 1 dense + 77 MoE, hidden=6144, vocab=120832, iHC=4, Gated MLA, ViT)
+
+[meta]
+spec = "hy4/v1"
+model = "Hy4-FP8"
+hidden_size = 6144
+vocab_size = 120832
+num_layers = 78
+num_routed_experts = 256
+num_experts_per_rank = 32
+num_topk = 8
+moe_intermediate = 2048
+head_dim = 512
+rope_dim = 64
+n_heads = 64
+n_kv_heads = 1
+sliding_window = 128
+index_n_heads = 32
+index_head_dim = 128
+index_topk = 512
+hc_mult = 4
+sinkhorn_iters = 20
+rms_norm_eps = 1.0e-5
+hc_eps = 1.0e-6
+
+[gates.accuracy]
+bf16_min_cos = 0.9999
+bf16_max_rel_l2 = 1.0e-2
+fp8_min_cos = 0.999
+fp8_max_rel_l2 = 3.0e-2
+fp4_min_cos = 0.995
+fp4_max_rel_l2 = 8.0e-2
+
+[gates.system]
+max_host_launch_us = 20.0
+warmups = 20
+measure_iters = 100
+graph_replays = 100
+
+[gates.roofline]
+phase1_min_mbu = 0.35
+phase1_min_mfu = 0.50
+phase2_target_mbu = 0.65
+phase2_target_mfu = 0.75
+max_host_gap_ratio = 0.05
+hbm_probe_bytes = 536870912
+
+# ============================================================================
+# OP-A1: Dense Quantized GEMM (Hy4 QkvA=2624, linear_gate=16384, dense_MLP=18432, LMHead=120832)
+# ============================================================================
+[[op_a1]]
+name = "decode_m1_qkva"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+m = 1
+n = 2624
+k = 6144
+dtypes = ["bf16", "fp8"]
+
+[[op_a1]]
+name = "decode_m8_linear_gate_parity"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+m = 8
+n = 2048
+k = 6144
+dtypes = ["bf16", "fp8"]
+
+[[op_a1]]
+name = "decode_m32_linear_gate"
+phase = "decode"
+regime = "memory"
+profile = "roofline"
+m = 32
+n = 16384
+k = 6144
+dtypes = ["bf16", "fp8"]
+
+[[op_a1]]
+name = "decode_m192_lmhead"
+phase = "decode"
+regime = "memory"
+profile = "roofline"
+m = 192
+n = 120832
+k = 6144
+dtypes = ["bf16", "fp8"]
+
+[[op_a1]]
+name = "prefill_m2048_dense_up"
+phase = "prefill"
+regime = "compute"
+profile = "roofline"
+m = 2048
+n = 18432
+k = 6144
+dtypes = ["bf16", "fp8"]
+
+[[op_a1]]
+name = "prefill_m8192_hidden_fpeak"
+phase = "prefill"
+regime = "compute"
+profile = "roofline"
+m = 8192
+n = 6144
+k = 6144
+dtypes = ["bf16", "fp8"]
+is_fpeak_probe = true
+
+# ============================================================================
+# OP-A2: MoE Grouped GEMM (EP8 -> 32 local experts, hidden=6144, inter=2048)
+# ============================================================================
+[[op_a2]]
+name = "moe_decode_t8_parity"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+num_experts = 32
+total_tokens = 8
+hidden = 6144
+intermediate = 2048
+skew = "uniform"
+dtypes = ["bf16", "fp8", "mxfp4"]
+
+[[op_a2]]
+name = "moe_decode_t128"
+phase = "decode"
+regime = "memory"
+profile = "roofline"
+num_experts = 32
+total_tokens = 128
+hidden = 6144
+intermediate = 2048
+skew = "uniform"
+dtypes = ["bf16", "fp8", "mxfp4"]
+
+[[op_a2]]
+name = "moe_prefill_t8192"
+phase = "prefill"
+regime = "compute"
+profile = "roofline"
+num_experts = 32
+total_tokens = 8192
+hidden = 6144
+intermediate = 2048
+skew = "uniform"
+dtypes = ["bf16", "fp8", "mxfp4"]
+
+# ============================================================================
+# OP-A3: Sparse MLA Prefill & Decode (64 heads, kv_lora_rank=512, rope=64)
+# ============================================================================
+[[op_a3]]
+name = "mla_decode_b1_sq1_kv512_parity"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+is_decode = true
+batch = 1
+seq_q = 1
+seq_kv = 512
+n_heads = 64
+head_dim = 512
+rope_dim = 64
+topk = 128
+sliding_window = 128
+
+[[op_a3]]
+name = "mla_prefill_packed2048"
+phase = "prefill"
+regime = "compute"
+profile = "roofline"
+is_decode = false
+batch = 4
+seq_q = 512
+seq_kv = 2048
+n_heads = 64
+head_dim = 512
+rope_dim = 64
+topk = 512
+sliding_window = 128
+
+# ============================================================================
+# OP-A4: Sparse Lightning Indexer (32 heads x 128 dim)
+# ============================================================================
+[[op_a4]]
+name = "indexer_sq8_kv1024_parity"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+seq_q = 8
+seq_kv = 1024
+n_heads = 32
+head_dim = 128
+topk = 512
+block_size = 8
+topk_blocks = 128
+
+[[op_a4]]
+name = "indexer_sq32_kv16384"
+phase = "decode"
+regime = "memory"
+profile = "roofline"
+seq_q = 32
+seq_kv = 16384
+n_heads = 32
+head_dim = 128
+topk = 512
+block_size = 8
+topk_blocks = 2048
+
+# ============================================================================
+# OP-A5: EP8 Dispatch & Combine (hidden=6144, 256 experts, top-8)
+# ============================================================================
+[[op_a5]]
+name = "ep_decode_m8_parity"
+phase = "decode"
+regime = "comm"
+profile = "parity"
+ranks = 8
+tokens_per_rank = 8
+hidden = 6144
+num_experts = 256
+topk = 8
+
+[[op_a5]]
+name = "ep_decode_m16"
+phase = "decode"
+regime = "comm"
+profile = "roofline"
+ranks = 8
+tokens_per_rank = 16
+hidden = 6144
+num_experts = 256
+topk = 8
+
+# ============================================================================
+# OP-B1: RMSNorm + Dynamic Block Quantization (D=6144)
+# ============================================================================
+[[op_b1]]
+name = "rmsnorm_m32_d6144_fp8_resid"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+m = 32
+d = 6144
+group_size = 32
+do_quant = true
+has_residual = true
+
+[[op_b1]]
+name = "rmsnorm_m8192_d6144_fp8"
+phase = "prefill"
+regime = "memory"
+profile = "roofline"
+m = 8192
+d = 6144
+group_size = 32
+do_quant = true
+has_residual = true
+
+# ============================================================================
+# OP-B2: KV Norm + RoPE + Paged KV Write (D=512, rope=64)
+# ============================================================================
+[[op_b2]]
+name = "kvnorm_m32_d512_decode"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+n = 32
+d = 512
+rope_dim = 64
+cast_back = 1
+
+[[op_b2]]
+name = "kvnorm_m8192_d512_prefill"
+phase = "prefill"
+regime = "memory"
+profile = "roofline"
+n = 8192
+d = 512
+rope_dim = 64
+cast_back = 1
+
+# ============================================================================
+# OP-B3: MoE Router Gate (256 experts, hidden=6144, top-8)
+# ============================================================================
+[[op_b3]]
+name = "router_m32_e256"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+tokens = 32
+num_experts = 256
+hidden = 6144
+num_topk = 8
+
+[[op_b3]]
+name = "router_m8192_e256"
+phase = "prefill"
+regime = "memory"
+profile = "roofline"
+tokens = 8192
+num_experts = 256
+hidden = 6144
+num_topk = 8
+
+# ============================================================================
+# OP-B4: Multi-Stream Residual Mixing (Hy4 iHC, hc_mult=4, hidden=6144)
+# ============================================================================
+[[op_b4]]
+name = "ihc_m32_d6144"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+tokens = 32
+hidden = 6144
+hc_mult = 4
+sinkhorn_iters = 20
+
+[[op_b4]]
+name = "ihc_m8192_d6144"
+phase = "prefill"
+regime = "memory"
+profile = "roofline"
+tokens = 8192
+hidden = 6144
+hc_mult = 4
+sinkhorn_iters = 20
+
+# ============================================================================
+# OP-B5: Device Sampling & Greedy Top-2 (vocab=120832)
+# ============================================================================
+[[op_b5]]
+name = "sampling_b1_v120832"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+batch = 1
+vocab = 120832
+
+[[op_b5]]
+name = "sampling_b32_v120832"
+phase = "decode"
+regime = "memory"
+profile = "roofline"
+batch = 32
+vocab = 120832
+
+# ============================================================================
+# OP-C3: Vision Tower (Hy4 ViT: 2D RoPE + Varlen Non-Causal Attention)
+# ============================================================================
+[[op_c3]]
+name = "vit_b2_p128_h16_d64_parity"
+phase = "prefill"
+regime = "compute"
+profile = "parity"
+batch = 2
+patches_per_image = 64
+n_heads = 16
+head_dim = 64
+
+[[op_c3]]
+name = "vit_b4_p2048_h16_d64"
+phase = "prefill"
+regime = "compute"
+profile = "roofline"
+batch = 4
+patches_per_image = 512
+n_heads = 16
+head_dim = 64

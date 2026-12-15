@@ -292,6 +292,50 @@ typedef struct hg_sampling_sample_args_t {
     hg_tensor_t*       out_token_ids; /* [B] I32 */
 } hg_sampling_sample_args_t;
 
+/* ------------------------------------------------------------------------- *
+ * Phase 2 Extension Operator Argument Structs (OP-C1..C3, optional vtable slots)
+ * ------------------------------------------------------------------------- */
+
+/* OP-C1: Engram Gate (residual-stream gating for table-fetched KV projections) */
+typedef struct hg_engram_gate_args_t {
+    const hg_tensor_t* hidden;       /* [T, hc, H] BF16 */
+    const hg_tensor_t* kv;           /* [T, hc + 1, H] BF16 (first hc = K, last = V) */
+    const hg_tensor_t* weight_fused; /* [hc, H] F32 = float(wh) * float(we) */
+    const hg_tensor_t* image_mask;   /* Optional [T] U8 (1 = passthrough, 0 = gate) */
+    hg_tensor_t*       out;          /* Optional [T, hc, H] BF16 (NULL = in-place on hidden) */
+    float              eps;          /* Inside rsqrt (1e-20 upstream) */
+    float              clamp_value;  /* Floor on |dot| before sqrt (1e-6 upstream) */
+} hg_engram_gate_args_t;
+
+/* OP-C2: 3-Layer Draft / DFlash Speculative Confidence Head */
+typedef struct hg_draft_confidence_args_t {
+    const hg_tensor_t* x0;             /* [N, n_embed] BF16 */
+    const hg_tensor_t* x1;             /* Optional [N, markov_rank] BF16 iff has_markov_emb!=0 */
+    const hg_tensor_t* weight;         /* [n_embed + markov_rank] BF16 */
+    hg_tensor_t*       out;            /* [N] F32 (arbitrary stride[0] >= 1) */
+    float              temperature;    /* Positive logit divisor (> 0) */
+    int32_t            has_markov_emb; /* 0 or 1 */
+} hg_draft_confidence_args_t;
+
+/* OP-C3a: Vision Tower 2D Rotary (NeoX non-interleaved, 4-segment row/col cache) */
+typedef struct hg_vision_rope_2d_args_t {
+    hg_tensor_t*       x;              /* [seqlen, n_heads, rotary_dim] BF16 in-place */
+    const hg_tensor_t* cos_sin_cache;  /* [seqlen_ro, rotary_dim] F32 (cos[0..half], sin[half..]) */
+    int32_t            seqlen_offset;  /* Starting row offset into cos_sin_cache */
+    int32_t            interleaved;    /* 0 = NeoX half-split (dsv41f ViT); 1 = unsupported */
+} hg_vision_rope_2d_args_t;
+
+/* OP-C3b: Vision Tower Varlen Non-Causal Attention (16 heads x 64 dim) */
+typedef struct hg_vision_attn_args_t {
+    const hg_tensor_t* q;             /* [total_patches, n_heads, head_dim] BF16 */
+    const hg_tensor_t* k;             /* [total_patches, n_heads, head_dim] BF16 */
+    const hg_tensor_t* v;             /* [total_patches, n_heads, head_dim] BF16 */
+    const hg_tensor_t* cu_seqlens;    /* [batch + 1] I32 (monotone, 0..total_patches) */
+    hg_tensor_t*       out;           /* [total_patches, n_heads, head_dim] BF16 */
+    float              softmax_scale; /* 0.125f = 64^-0.5 for dsv41f ViT */
+    int32_t            is_causal;     /* 0 = non-causal (dsv41f ViT) */
+} hg_vision_attn_args_t;
+
 /* Unified plugin virtual table. Unimplemented optional entries must be NULL. */
 typedef struct hg_vtable_t {
     uint32_t abi_version;
@@ -411,6 +455,21 @@ typedef struct hg_vtable_t {
     int32_t (*sampling_top2)(const hg_sampling_top2_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
     int32_t (*sampling_sample_workspace)(const hg_sampling_sample_args_t* args, size_t* out_bytes);
     int32_t (*sampling_sample)(const hg_sampling_sample_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+
+    /* Phase 2 Optional Extension Slots (OP-C1..C3; may be NULL for Phase 1 backends) */
+    /* OP-C1: Engram Gate */
+    int32_t (*engram_gate_workspace)(const hg_engram_gate_args_t* args, size_t* out_bytes);
+    int32_t (*engram_gate)(const hg_engram_gate_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+
+    /* OP-C2: Draft Confidence Head */
+    int32_t (*draft_confidence_workspace)(const hg_draft_confidence_args_t* args, size_t* out_bytes);
+    int32_t (*draft_confidence)(const hg_draft_confidence_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+
+    /* OP-C3: Vision Tower (2D RoPE + Non-Causal Varlen Attention) */
+    int32_t (*vision_rope_2d_workspace)(const hg_vision_rope_2d_args_t* args, size_t* out_bytes);
+    int32_t (*vision_rope_2d)(const hg_vision_rope_2d_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
+    int32_t (*vision_attn_varlen_workspace)(const hg_vision_attn_args_t* args, size_t* out_bytes);
+    int32_t (*vision_attn_varlen)(const hg_vision_attn_args_t* args, void* workspace, size_t workspace_bytes, void* stream);
 } hg_vtable_t;
 
 /* Single mandatory exported entrypoint for any HardwareGround backend DSO. */

@@ -509,3 +509,90 @@ regime = "memory"
 profile = "roofline"
 batch = 32
 vocab = 129280
+
+# ============================================================================
+# Phase 2 Extension Operators (OP-C1..C3, optional for Phase 1 backends)
+# ============================================================================
+
+# OP-C1: Engram Gate (layers 1 & 14, hc_mult=4, hidden=5120)
+[[op_c1]]
+name = "engram_t1_hc4_d5120"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+tokens = 1
+hc_mult = 4
+hidden = 5120
+with_image_mask = true
+
+[[op_c1]]
+name = "engram_t32_hc4_d5120"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+tokens = 32
+hc_mult = 4
+hidden = 5120
+with_image_mask = true
+
+[[op_c1]]
+name = "engram_t2048_hc4_d5120"
+phase = "prefill"
+regime = "memory"
+profile = "roofline"
+tokens = 2048
+hc_mult = 4
+hidden = 5120
+with_image_mask = false
+
+# OP-C2: 3-Layer Draft / DFlash Speculative Confidence Head
+[[op_c2]]
+name = "draft_conf_n16_e1024"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+rows = 16
+n_embed = 1024
+markov_rank = 0
+has_markov_emb = false
+
+[[op_c2]]
+name = "draft_conf_n32_e2048_m64"
+phase = "decode"
+regime = "memory"
+profile = "parity"
+rows = 32
+n_embed = 2048
+markov_rank = 64
+has_markov_emb = true
+
+[[op_c2]]
+name = "draft_conf_n1024_e2048_m64"
+phase = "prefill"
+regime = "memory"
+profile = "roofline"
+rows = 1024
+n_embed = 2048
+markov_rank = 64
+has_markov_emb = true
+
+# OP-C3: Vision Tower (32-layer ViT: 2D RoPE + 16x64 Non-Causal Varlen Attention)
+[[op_c3]]
+name = "vit_b2_p128_h16_d64_parity"
+phase = "prefill"
+regime = "compute"
+profile = "parity"
+batch = 2
+patches_per_image = 64
+n_heads = 16
+head_dim = 64
+
+[[op_c3]]
+name = "vit_b4_p2048_h16_d64"
+phase = "prefill"
+regime = "compute"
+profile = "roofline"
+batch = 4
+patches_per_image = 512
+n_heads = 16
+head_dim = 64

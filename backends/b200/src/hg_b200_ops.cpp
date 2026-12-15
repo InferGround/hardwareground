@@ -1749,6 +1749,62 @@ static int32_t b200_sampling_sample(const hg_sampling_sample_args_t* args,
 }
 
 /* ========================================================================= *
+ * Phase 2 Extension Operators: OP-C1 (Engram), OP-C2 (Draft), OP-C3 (Vision)
+ * ========================================================================= */
+
+static int32_t b200_engram_gate_workspace(const hg_engram_gate_args_t* args, size_t* out_bytes) {
+    if (!args || !out_bytes) return failf(HG_ERR_INVALID, "engram_gate_workspace: null pointer");
+    *out_bytes = 0;
+    return HG_OK;
+}
+
+static int32_t b200_engram_gate(const hg_engram_gate_args_t* args,
+                                void* workspace, size_t workspace_bytes, void* stream) {
+    (void)workspace;
+    (void)workspace_bytes;
+    return launch_engram_gate_cuda(args, stream);
+}
+
+static int32_t b200_draft_confidence_workspace(const hg_draft_confidence_args_t* args, size_t* out_bytes) {
+    if (!args || !out_bytes) return failf(HG_ERR_INVALID, "draft_confidence_workspace: null pointer");
+    *out_bytes = 0;
+    return HG_OK;
+}
+
+static int32_t b200_draft_confidence(const hg_draft_confidence_args_t* args,
+                                     void* workspace, size_t workspace_bytes, void* stream) {
+    (void)workspace;
+    (void)workspace_bytes;
+    return launch_draft_confidence_cuda(args, stream);
+}
+
+static int32_t b200_vision_rope_2d_workspace(const hg_vision_rope_2d_args_t* args, size_t* out_bytes) {
+    if (!args || !out_bytes) return failf(HG_ERR_INVALID, "vision_rope_2d_workspace: null pointer");
+    *out_bytes = 0;
+    return HG_OK;
+}
+
+static int32_t b200_vision_rope_2d(const hg_vision_rope_2d_args_t* args,
+                                   void* workspace, size_t workspace_bytes, void* stream) {
+    (void)workspace;
+    (void)workspace_bytes;
+    return launch_vision_rope_2d_cuda(args, stream);
+}
+
+static int32_t b200_vision_attn_varlen_workspace(const hg_vision_attn_args_t* args, size_t* out_bytes) {
+    if (!args || !out_bytes) return failf(HG_ERR_INVALID, "vision_attn_varlen_workspace: null pointer");
+    *out_bytes = 0;
+    return HG_OK;
+}
+
+static int32_t b200_vision_attn_varlen(const hg_vision_attn_args_t* args,
+                                       void* workspace, size_t workspace_bytes, void* stream) {
+    (void)workspace;
+    (void)workspace_bytes;
+    return launch_vision_attn_varlen_cuda(args, stream);
+}
+
+/* ========================================================================= *
  * Unified Vtable (All 5 Phase 0 Primitives + All 10 Phase 1 Operators)
  * ========================================================================= */
 
@@ -1832,6 +1888,15 @@ static const hg_vtable_t kB200Vtable = {
     .sampling_top2 = b200_sampling_top2,
     .sampling_sample_workspace = b200_sampling_sample_workspace,
     .sampling_sample = b200_sampling_sample,
+
+    .engram_gate_workspace = b200_engram_gate_workspace,
+    .engram_gate = b200_engram_gate,
+    .draft_confidence_workspace = b200_draft_confidence_workspace,
+    .draft_confidence = b200_draft_confidence,
+    .vision_rope_2d_workspace = b200_vision_rope_2d_workspace,
+    .vision_rope_2d = b200_vision_rope_2d,
+    .vision_attn_varlen_workspace = b200_vision_attn_varlen_workspace,
+    .vision_attn_varlen = b200_vision_attn_varlen,
 };
 
 }  // namespace hg_b200

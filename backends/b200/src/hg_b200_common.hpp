@@ -80,6 +80,12 @@ size_t compute_sampling_sample_workspace(const hg_sampling_sample_args_t* args);
 int32_t launch_sampling_sample_cuda(const hg_sampling_sample_args_t* args,
                                     void* workspace, size_t workspace_bytes, void* stream);
 
+/* Group C: Phase 2 Extension CUDA kernels (hg_b200_kernels_c.cu). */
+int32_t launch_engram_gate_cuda(const hg_engram_gate_args_t* args, void* stream);
+int32_t launch_draft_confidence_cuda(const hg_draft_confidence_args_t* args, void* stream);
+int32_t launch_vision_rope_2d_cuda(const hg_vision_rope_2d_args_t* args, void* stream);
+int32_t launch_vision_attn_varlen_cuda(const hg_vision_attn_args_t* args, void* stream);
+
 /* Group A helper CUDA kernels (hg_b200_kernels_a.cu). */
 int32_t launch_moe_psum_scatter_cuda(const hg_tensor_t* x, const hg_tensor_t* expert_offsets,
                                      int64_t num_experts, int64_t mk_align,

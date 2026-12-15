@@ -369,6 +369,50 @@ pub struct HgSamplingSampleArgs {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HgEngramGateArgs {
+    pub hidden: *const HgTensor,
+    pub kv: *const HgTensor,
+    pub weight_fused: *const HgTensor,
+    pub image_mask: *const HgTensor,
+    pub out: *mut HgTensor,
+    pub eps: f32,
+    pub clamp_value: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HgDraftConfidenceArgs {
+    pub x0: *const HgTensor,
+    pub x1: *const HgTensor,
+    pub weight: *const HgTensor,
+    pub out: *mut HgTensor,
+    pub temperature: f32,
+    pub has_markov_emb: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HgVisionRope2dArgs {
+    pub x: *mut HgTensor,
+    pub cos_sin_cache: *const HgTensor,
+    pub seqlen_offset: i32,
+    pub interleaved: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HgVisionAttnArgs {
+    pub q: *const HgTensor,
+    pub k: *const HgTensor,
+    pub v: *const HgTensor,
+    pub cu_seqlens: *const HgTensor,
+    pub out: *mut HgTensor,
+    pub softmax_scale: f32,
+    pub is_causal: i32,
+}
+
+#[repr(C)]
 pub struct HgVtable {
     pub abi_version: u32,
     pub struct_size: u32,
@@ -488,6 +532,16 @@ pub struct HgVtable {
     pub sampling_top2: Option<unsafe extern "C" fn(*const HgSamplingTop2Args, *mut c_void, usize, *mut c_void) -> i32>,
     pub sampling_sample_workspace: Option<unsafe extern "C" fn(*const HgSamplingSampleArgs, *mut usize) -> i32>,
     pub sampling_sample: Option<unsafe extern "C" fn(*const HgSamplingSampleArgs, *mut c_void, usize, *mut c_void) -> i32>,
+
+    /* Phase 2 Optional Extension Slots (OP-C1..C3) */
+    pub engram_gate_workspace: Option<unsafe extern "C" fn(*const HgEngramGateArgs, *mut usize) -> i32>,
+    pub engram_gate: Option<unsafe extern "C" fn(*const HgEngramGateArgs, *mut c_void, usize, *mut c_void) -> i32>,
+    pub draft_confidence_workspace: Option<unsafe extern "C" fn(*const HgDraftConfidenceArgs, *mut usize) -> i32>,
+    pub draft_confidence: Option<unsafe extern "C" fn(*const HgDraftConfidenceArgs, *mut c_void, usize, *mut c_void) -> i32>,
+    pub vision_rope_2d_workspace: Option<unsafe extern "C" fn(*const HgVisionRope2dArgs, *mut usize) -> i32>,
+    pub vision_rope_2d: Option<unsafe extern "C" fn(*const HgVisionRope2dArgs, *mut c_void, usize, *mut c_void) -> i32>,
+    pub vision_attn_varlen_workspace: Option<unsafe extern "C" fn(*const HgVisionAttnArgs, *mut usize) -> i32>,
+    pub vision_attn_varlen: Option<unsafe extern "C" fn(*const HgVisionAttnArgs, *mut c_void, usize, *mut c_void) -> i32>,
 }
 
 pub fn status_name(code: i32) -> &'static str {
@@ -505,7 +559,7 @@ pub fn status_name(code: i32) -> &'static str {
 pub struct LoadedBackend {
     _lib: Library,
     pub path: PathBuf,
-    pub vtable: *const HgVtable,
+    vtable: Box<HgVtable>,
     pub caps: HgCaps,
     pub device_id: i32,
 }
@@ -520,26 +574,39 @@ impl LoadedBackend {
             lib.get(b"hg_get_vtable\0")
                 .context("missing symbol hg_get_vtable")?
         };
-        let vtable = unsafe { get_vtable(HG_ABI_VERSION) };
-        if vtable.is_null() {
+        let raw_vtable = unsafe { get_vtable(HG_ABI_VERSION) };
+        if raw_vtable.is_null() {
             bail!("hg_get_vtable(0x{:08x}) returned NULL", HG_ABI_VERSION);
         }
-        let vt = unsafe { &*vtable };
-        if vt.abi_version != HG_ABI_VERSION {
+        let raw_header = unsafe { std::slice::from_raw_parts(raw_vtable as *const u32, 2) };
+        let abi_ver = raw_header[0];
+        let raw_size = raw_header[1];
+        if abi_ver != HG_ABI_VERSION {
             bail!(
                 "ABI version mismatch: got 0x{:08x}, expected 0x{:08x}",
-                vt.abi_version,
+                abi_ver,
                 HG_ABI_VERSION
             );
         }
         let expected_size = std::mem::size_of::<HgVtable>() as u32;
-        if vt.struct_size != expected_size {
+        let phase1_min_size = std::mem::offset_of!(HgVtable, engram_gate_workspace) as u32;
+        if raw_size < phase1_min_size || raw_size > expected_size {
             bail!(
-                "HgVtable struct_size mismatch: got {}, expected {}",
-                vt.struct_size,
+                "HgVtable struct_size mismatch: got {}, expected [{}, {}]",
+                raw_size,
+                phase1_min_size,
                 expected_size
             );
         }
+        let mut owned_vt = Box::new(unsafe { std::mem::zeroed::<HgVtable>() });
+        unsafe {
+            ptr::copy_nonoverlapping(
+                raw_vtable as *const u8,
+                (&mut *owned_vt as *mut HgVtable) as *mut u8,
+                raw_size as usize,
+            );
+        }
+        let vt = &*owned_vt;
 
         let query_caps = vt.query_caps.context("vtable->query_caps is NULL")?;
         let mut caps = HgCaps::default();
@@ -571,14 +638,14 @@ impl LoadedBackend {
         Ok(Self {
             _lib: lib,
             path: abs_path,
-            vtable,
+            vtable: owned_vt,
             caps,
             device_id: effective_dev,
         })
     }
 
     pub fn vt(&self) -> &HgVtable {
-        unsafe { &*self.vtable }
+        &self.vtable
     }
 
     pub fn last_error(&self) -> String {

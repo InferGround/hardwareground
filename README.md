@@ -4,34 +4,38 @@
 
 [中文 README](README.zh-CN.md) | [Vendor Onboarding Guide](docs/VENDOR_ONBOARDING.md) | [8×B200 Reference Scorecard](reports/b200-dsv41f-v1.md)
 
-HardwareGround narrows a frontier LLM's kernel and runtime requirements (`DeepSeek-V4.1-Flash` / `dsv41f` in `spec/dsv41f/v1`) into a thin, hardware-neutral **pure C99 ABI** (`spec/dsv41f/v1/hg_abi.h`), paired with:
+HardwareGround narrows frontier LLM kernel and runtime requirements (`spec/dsv41f/v1`, `spec/glm53/v1`, `spec/hy4/v1`) into a single hardware-neutral **pure C99 ABI** (`spec/dsv41f/v1/hg_abi.h`), paired with:
 
-1. **Semantic Golden Backend (`backends/cpu-ref`)**: Readable FP32/BF16 reference implementation covering all Phase 0 runtime primitives (`RT-01~05`) and Phase 1 operator groups (`OP-A1~A5`, `OP-B1~B5`). Compiles in seconds on any Linux CPU host.
-2. **SM100 Pure-Source Reference Backend (`backends/b200`)**: 100% open-source compiled NVIDIA B200 backend with self-contained snapshotted MIT vendor kernels (`backends/b200/vendor/`: `DeepGEMM`, `DeepJIT`, `FlashMLA`, `DeepSelect`) + pure CUDA Group B & NVLink `cudaIpc` EP8 kernels — **zero `libtorch`, zero `libpython`, zero `cuBLAS`/`cuBLASLt`, zero NCCL/NVSHMEM**.
-3. **Automated 3-Gate Verifier & Anti-Drift Suite (`harness/hg-verify`)**: Loads any `libhg_<vendor>.so` via `dlopen` (zero Rust changes required from hardware vendors) and validates:
+1. **Semantic Golden Backend (`backends/cpu-ref`)**: Readable FP32/BF16 reference implementation covering all Phase 0 runtime primitives (`RT-01~05`), Phase 1 operator groups (`OP-A1~A5`, `OP-B1~B5`), and Phase 2 extensions (`OP-C1~C3`). Compiles in seconds on any Linux CPU host.
+2. **SM100 Pure-Source Reference Backend (`backends/b200`)**: 100% open-source compiled NVIDIA B200 backend with self-contained snapshotted MIT vendor kernels (`backends/b200/vendor/`: `DeepGEMM`, `DeepJIT`, `FlashMLA`, `DeepSelect`) + pure CUDA Group B, Group C (`OP-C1~C3`), and NVLink `cudaIpc` EP8 kernels — **zero `libtorch`, zero `libpython`, zero `cuBLAS`/`cuBLASLt`, zero NCCL/NVSHMEM**.
+3. **Automated 3-Gate Verifier & Anti-Drift Suite (`harness/hg-verify`)**: Loads any `libhg_<vendor>.so` via `dlopen` (zero Rust changes required from hardware vendors) and validates across any model spec (`dsv41f/v1`, `glm53/v1`, `hy4/v1`):
    - **Gate 1 (Correctness, Negatives & Determinism)**: Numerical parity vs `cpu-ref`, negative error-code checks, and multi-run bitwise SHA-256 determinism.
    - **Gate 2 (System Compliance)**: Zero hot-path implicit memory allocations (`0 B`), `< 20 us` async host launch latency, static Graph Capture & 100× Replay SHA-256 match, 8-process EP8 concurrency, and `ldd` runtime dependency whitelist.
    - **Gate 3 (Empirical Roofline)**: Empirical `beta_peak` (`RT-04`), `F_peak` (`OP-A1`), `B_comm` (`RT-05`), and Graph-Replay MBU / MFU across real `shapes.toml` matrices.
    - **Chained Anti-Drift Smoke (`--anti-drift`)**: Chains all 10 Phase 1 operators through a full single-layer `dsv41f` forward pass + 4-step autoregressive decode loop against `cpu-ref`.
 4. **Vendor Starter Template (`backends/template-vendor`)**: Minimal C99/C++ skeleton to onboard a new accelerator in 30 minutes (see [docs/VENDOR_ONBOARDING.md](docs/VENDOR_ONBOARDING.md)).
 
-## 8×B200 Pure-Source Reference Scorecard (`dsv41f/v1`)
+## 8×B200 Pure-Source Reference Scorecards (Multi-Model)
 
-Measured on `NVIDIA B200` (`sm_100a` ×8, broker job `20261215-072855-6042`; full reports in [reports/b200-dsv41f-v1.md](reports/b200-dsv41f-v1.md) and [reports/b200-anti-drift-v1.md](reports/b200-anti-drift-v1.md)):
+Measured on `NVIDIA B200` (`sm_100a` ×8, broker job `20261215-074433-0944`):
 
-- **Overall Verdict**: **PASS** — **31/31 Gate 1 PASS** (incl. `OP-A2` `BF16` / `FP8×FP8` / `FP8×MXFP4`), **14/14 Gate 2 PASS** (`0 B` hot-path delta, `4.04–11.66 us` host launch across all ops, 100× Graph Replay exact, 8-process 8-GPU NVLink P2P EP8 PASS, `ldd_b200_pure_source` PASS), **6/6 Chained Anti-Drift PASS**
-- **Empirical Baselines**:
-  - `beta_peak` (`RT-04`): **`6818.16 GB/s`**
-  - `F_peak` BF16 / FP8 (`OP-A1`): **`1634.41 / 2986.93 TFLOPS`**
-  - `B_comm` (`RT-05`, GPU 0↔1 NVLink P2P): **uni `710.37 GB/s` / bi `1216.94 GB/s` / 4 KB lat `3.33 us`**
-- **Selected Roofline Highlights**:
-  - `OP-A1` `decode_m192_lmhead_bf16 / fp8`: `6183.63 GB/s` / `5978.93 GB/s` (~`90% MBU`), `prefill_m8192_qkv_fpeak_bf16 / fp8`: `1633.61 TFLOPS (100.0% MFU)` / `2985.27 TFLOPS (99.9% MFU)`
-  - `OP-A2` `moe_decode_t192_skew2x` (`bf16 / fp8 / mxfp4`): `563.07 us (88.6% MBU)` / **`301.26 us (85.4% MBU, 5824.7 GB/s)`** / **`212.85 us (62.4% MBU, 4253.8 GB/s)`**
-  - `OP-A2` `moe_prefill_t12288` (`bf16 / fp8 / mxfp4`): `935.92 us (929.3 TFLOPS)` / **`595.63 us (1460.2 TFLOPS)`** / **`535.86 us (1623.1 TFLOPS)`**
-  - `OP-A3` `mla_prefill_packed2048`: **`262.69 us`** (`5109.40 GB/s`, **`74.9% MBU`**, `523.20 TFLOPS`)
-  - `OP-A4` `indexer_sq32_kv16384`: **`58.22 us`** (`73.77 TFLOPS`, SM100 Tensor Core `Q@K^T` + vendor `DeepSelect`)
-  - `OP-B1` `rmsnorm_m8192_d5120_fp8`: **`74.13 us`** (`5110.19 GB/s`, **`74.9% MBU`**)
-  - `OP-B4` `mhc_m8192_d5120`: **`187.94 us`** (`6248.96 GB/s`, **`91.7% MBU`**)
+| Model Spec | Target Architecture | Gate 1 | Gate 2 | Empirical `beta_peak` / `F_peak` (BF16 / FP8) | Full Report |
+| -- | -- | -- | -- | -- | -- |
+| **`dsv41f/v1`** | DeepSeek-V4.1-Flash (`H=5120, E=384/48, mHC=4, Engram, Draft, ViT`) | **36/36 PASS** | **17/17 PASS** (`3.17–14.82 us`) | `6779.6 GB/s` / `1637.8 / 3006.0 TFLOPS` | [b200-dsv41f-v1.md](reports/b200-dsv41f-v1.md) & [Anti-Drift (6/6)](reports/b200-anti-drift-v1.md) |
+| **`glm53/v1`** | GLM-5.3 (`H=6144, V=154880, E=256/32, top-8, I=2048, MLA`) | **19/19 PASS** | **13/13 PASS** (`3.30–14.85 us`) | `6740.5 GB/s` / `1637.8 / 3005.0 TFLOPS` | [b200-glm53-v1.md](reports/b200-glm53-v1.md) |
+| **`hy4/v1`** | Hy4-FP8 (`H=6144, V=120832, E=256/32, iHC=4, Gated MLA, ViT`) | **21/21 PASS** | **15/15 PASS** (`3.16–14.52 us`) | `6814.5 GB/s` / `1639.4 / 3003.0 TFLOPS` | [b200-hy4-v1.md](reports/b200-hy4-v1.md) |
+
+- **Selected Roofline Highlights (`dsv41f/v1`, `glm53/v1`, `hy4/v1`)**:
+  - `OP-A1` `prefill_m8192_qkv_fpeak_bf16 / fp8` (`dsv41f`): `1639.0 TFLOPS (100.0% MFU)` / `3001.3 TFLOPS (99.8% MFU)`; `Hy4 prefill_m2048_dense_up`: `1668.1 / 3037.0 TFLOPS (100.0% MFU)`
+  - `OP-A2` `moe_decode_t192_skew2x` (`dsv41f`, `bf16 / fp8 / mxfp4`): `562.6 us (89.2% MBU)` / **`301.0 us (86.0% MBU, 5829.9 GB/s)`** / **`212.9 us (62.7% MBU, 4252.5 GB/s)`**
+  - `OP-A2` `moe_prefill_t12288` (`dsv41f`) / `moe_prefill_t8192` (`glm53`): `BF16 931 / 1006 TFLOPS`, **`FP8 1456 / 1525 TFLOPS`**, **`MXFP4 1625 / 1752 TFLOPS`**
+  - `OP-A3` `mla_prefill_packed2048`: **`262.1 us`** (`5120.3 GB/s`, **`75.5% MBU`**, `524.3 TFLOPS`)
+  - `OP-A4` `indexer_sq32_kv16384`: **`58.8 us`** (`73.0 TFLOPS`, SM100 Tensor Core `Q@K^T` + vendor `DeepSelect`)
+  - `OP-B1` `rmsnorm_m8192_d5120_fp8` (`dsv41f`) / `d6144` (`glm53`, `hy4`): **`73.6 us (75.9% MBU)`** / **`83.0 us (5479 GB/s, 80.4–81.3% MBU)`**
+  - `OP-B4` `mhc_m8192_d5120` (`dsv41f`) / `ihc_m8192_d6144` (`hy4`): **`188.0 us (92.1% MBU)`** / **`219.4 us (6424 GB/s, 94.3% MBU)`**
+  - `OP-C1` `engram_t2048_hc4_d5120`: **`76.9 us`** (`3548 GB/s`, `52.3% MBU`, cos `1.000000`)
+  - `OP-C2` `draft_conf_n1024_e2048_m64`: **`8.40 us`** (`516 GB/s`, cos `1.000000`)
+  - `OP-C3` `vit_b2_p128_h16_d64_parity` / `vit_b4_p2048_h16_d64`: **`21.7 us`** / **`1059.1 us`** (cos `1.000000`, `0 B` workspace, Graph Replay exact)
 
 ## Quick Start (CPU-Only Sandbox)
 

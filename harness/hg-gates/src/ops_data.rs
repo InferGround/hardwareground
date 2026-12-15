@@ -29,6 +29,9 @@ pub enum OpId {
     OpB3,
     OpB4,
     OpB5,
+    OpC1,
+    OpC2,
+    OpC3,
 }
 
 impl OpId {
@@ -49,6 +52,9 @@ impl OpId {
             Self::OpB3,
             Self::OpB4,
             Self::OpB5,
+            Self::OpC1,
+            Self::OpC2,
+            Self::OpC3,
         ]
     }
 
@@ -69,6 +75,9 @@ impl OpId {
             Self::OpB3 => "OP-B3",
             Self::OpB4 => "OP-B4",
             Self::OpB5 => "OP-B5",
+            Self::OpC1 => "OP-C1",
+            Self::OpC2 => "OP-C2",
+            Self::OpC3 => "OP-C3",
         }
     }
 
@@ -90,6 +99,9 @@ impl OpId {
             "opb3" => Ok(Self::OpB3),
             "opb4" => Ok(Self::OpB4),
             "opb5" => Ok(Self::OpB5),
+            "opc1" => Ok(Self::OpC1),
+            "opc2" => Ok(Self::OpC2),
+            "opc3" => Ok(Self::OpC3),
             _ => bail!("unknown op selector: {}", s),
         }
     }
@@ -1695,4 +1707,289 @@ pub fn bf16_from_le_bytes(bytes: &[u8]) -> Vec<u16> {
 pub fn vec_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
     let u: Vec<u16> = vals.iter().map(|&v| f32_to_bf16(v)).collect();
     u16_slice_to_bytes(&u)
+}
+
+/* ========================================================================= *
+ * Phase 2 Extension Helpers (OP-C1 Engram, OP-C2 Draft, OP-C3 Vision)
+ * ========================================================================= */
+
+pub fn run_engram_gate_on_backend(
+    backend: &LoadedBackend,
+    tokens: i64,
+    hc_mult: i64,
+    hidden: i64,
+    with_image_mask: bool,
+    seed: u64,
+) -> Result<(Vec<f32>, String)> {
+    let mut rng = Rng::new(seed);
+    let xb = u16_slice_to_bytes(
+        &(0..(tokens * hc_mult * hidden) as usize)
+            .map(|_| rng.next_bf16(-1.0, 1.0))
+            .collect::<Vec<_>>(),
+    );
+    let kvb = u16_slice_to_bytes(
+        &(0..(tokens * (hc_mult + 1) * hidden) as usize)
+            .map(|_| rng.next_bf16(-1.0, 1.0))
+            .collect::<Vec<_>>(),
+    );
+    let wf: Vec<f32> = (0..(hc_mult * hidden) as usize)
+        .map(|_| rng.next_f32(0.5, 1.5))
+        .collect();
+    let wfb = f32_slice_to_bytes(&wf);
+    let mask: Vec<u8> = (0..tokens as usize)
+        .map(|i| if with_image_mask && (i % 5 == 0) { 1u8 } else { 0u8 })
+        .collect();
+
+    let stream = backend.stream_create()?;
+    let x_buf = backend.malloc(xb.len())?;
+    let kv_buf = backend.malloc(kvb.len())?;
+    let wf_buf = backend.malloc(wfb.len())?;
+    let mask_buf = if with_image_mask {
+        let b = backend.malloc(mask.len())?;
+        backend.memcpy_h2d_sync(&b, &mask, &stream)?;
+        Some(b)
+    } else {
+        None
+    };
+    let out_buf = backend.malloc(xb.len())?;
+    backend.memcpy_h2d_sync(&x_buf, &xb, &stream)?;
+    backend.memcpy_h2d_sync(&kv_buf, &kvb, &stream)?;
+    backend.memcpy_h2d_sync(&wf_buf, &wfb, &stream)?;
+    backend.zero_device_buf(&out_buf, &stream)?;
+
+    let tx = HgTensor::row_major_3d(x_buf.ptr, tokens, hc_mult, hidden, HG_BF16);
+    let tkv = HgTensor::row_major_3d(kv_buf.ptr, tokens, hc_mult + 1, hidden, HG_BF16);
+    let twf = HgTensor::row_major_2d(wf_buf.ptr, hc_mult, hidden, HG_F32);
+    let tmask = mask_buf
+        .as_ref()
+        .map(|b| HgTensor::row_major_1d(b.ptr, tokens, HG_U8));
+    let mut tout = HgTensor::row_major_3d(out_buf.ptr, tokens, hc_mult, hidden, HG_BF16);
+
+    let args = HgEngramGateArgs {
+        hidden: &tx,
+        kv: &tkv,
+        weight_fused: &twf,
+        image_mask: tmask.as_ref().map_or(ptr::null(), |t| t as *const HgTensor),
+        out: &mut tout,
+        eps: 1e-20,
+        clamp_value: 1e-6,
+    };
+
+    let ws_fn = backend
+        .vt()
+        .engram_gate_workspace
+        .ok_or_else(|| anyhow::anyhow!("engram_gate_workspace is NULL"))?;
+    let run_fn = backend
+        .vt()
+        .engram_gate
+        .ok_or_else(|| anyhow::anyhow!("engram_gate is NULL"))?;
+    let mut ws_bytes = 0usize;
+    backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "engram_gate_workspace")?;
+    let ws = backend.malloc(ws_bytes)?;
+    backend.check(
+        unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) },
+        "engram_gate",
+    )?;
+    stream.sync()?;
+
+    let mut out_bytes = vec![0u8; xb.len()];
+    backend.memcpy_d2h_sync(&mut out_bytes, &out_buf, &stream)?;
+    let hash = sha256_bytes(&out_bytes);
+    Ok((bf16_bytes_to_f32(&out_bytes), hash))
+}
+
+pub fn run_draft_confidence_on_backend(
+    backend: &LoadedBackend,
+    rows: i64,
+    n_embed: i64,
+    markov_rank: i64,
+    has_markov_emb: bool,
+    seed: u64,
+) -> Result<(Vec<f32>, String)> {
+    let mut rng = Rng::new(seed);
+    let x0b = u16_slice_to_bytes(
+        &(0..(rows * n_embed) as usize)
+            .map(|_| rng.next_bf16(-0.5, 0.5))
+            .collect::<Vec<_>>(),
+    );
+    let x1b = if has_markov_emb && markov_rank > 0 {
+        u16_slice_to_bytes(
+            &(0..(rows * markov_rank) as usize)
+                .map(|_| rng.next_bf16(-0.5, 0.5))
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        Vec::new()
+    };
+    let wb = u16_slice_to_bytes(
+        &(0..(n_embed + markov_rank) as usize)
+            .map(|_| rng.next_bf16(-0.2, 0.2))
+            .collect::<Vec<_>>(),
+    );
+
+    let stream = backend.stream_create()?;
+    let x0_buf = backend.malloc(x0b.len())?;
+    let x1_buf = if !x1b.is_empty() {
+        let b = backend.malloc(x1b.len())?;
+        backend.memcpy_h2d_sync(&b, &x1b, &stream)?;
+        Some(b)
+    } else {
+        None
+    };
+    let w_buf = backend.malloc(wb.len())?;
+    let out_buf = backend.malloc((rows * 4) as usize)?;
+    backend.memcpy_h2d_sync(&x0_buf, &x0b, &stream)?;
+    backend.memcpy_h2d_sync(&w_buf, &wb, &stream)?;
+    backend.zero_device_buf(&out_buf, &stream)?;
+
+    let tx0 = HgTensor::row_major_2d(x0_buf.ptr, rows, n_embed, HG_BF16);
+    let tx1 = x1_buf
+        .as_ref()
+        .map(|b| HgTensor::row_major_2d(b.ptr, rows, markov_rank, HG_BF16));
+    let tw = HgTensor::row_major_1d(w_buf.ptr, n_embed + markov_rank, HG_BF16);
+    let mut tout = HgTensor::row_major_1d(out_buf.ptr, rows, HG_F32);
+
+    let args = HgDraftConfidenceArgs {
+        x0: &tx0,
+        x1: tx1.as_ref().map_or(ptr::null(), |t| t as *const HgTensor),
+        weight: &tw,
+        out: &mut tout,
+        temperature: 1.5,
+        has_markov_emb: if has_markov_emb { 1 } else { 0 },
+    };
+
+    let ws_fn = backend
+        .vt()
+        .draft_confidence_workspace
+        .ok_or_else(|| anyhow::anyhow!("draft_confidence_workspace is NULL"))?;
+    let run_fn = backend
+        .vt()
+        .draft_confidence
+        .ok_or_else(|| anyhow::anyhow!("draft_confidence is NULL"))?;
+    let mut ws_bytes = 0usize;
+    backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "draft_confidence_workspace")?;
+    let ws = backend.malloc(ws_bytes)?;
+    backend.check(
+        unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) },
+        "draft_confidence",
+    )?;
+    stream.sync()?;
+
+    let mut out_bytes = vec![0u8; (rows * 4) as usize];
+    backend.memcpy_d2h_sync(&mut out_bytes, &out_buf, &stream)?;
+    let hash = sha256_bytes(&out_bytes);
+    Ok((f32_bytes_to_f32(&out_bytes), hash))
+}
+
+pub fn run_vision_tower_on_backend(
+    backend: &LoadedBackend,
+    batch: i64,
+    patches_per_image: i64,
+    n_heads: i64,
+    head_dim: i64,
+    seed: u64,
+) -> Result<(Vec<f32>, String)> {
+    let total = batch * patches_per_image;
+    let mut rng = Rng::new(seed);
+    let qb = u16_slice_to_bytes(
+        &(0..(total * n_heads * head_dim) as usize)
+            .map(|_| rng.next_bf16(-0.7, 0.7))
+            .collect::<Vec<_>>(),
+    );
+    let kb = u16_slice_to_bytes(
+        &(0..(total * n_heads * head_dim) as usize)
+            .map(|_| rng.next_bf16(-0.7, 0.7))
+            .collect::<Vec<_>>(),
+    );
+    let vb = u16_slice_to_bytes(
+        &(0..(total * n_heads * head_dim) as usize)
+            .map(|_| rng.next_bf16(-0.7, 0.7))
+            .collect::<Vec<_>>(),
+    );
+    let half = (head_dim / 2) as usize;
+    let mut cs = vec![0.0f32; (total * head_dim) as usize];
+    for t in 0..(total as usize) {
+        for c in 0..half {
+            let theta = (t as f32) * (0.01 * ((c + 1) as f32));
+            cs[t * (head_dim as usize) + c] = theta.cos();
+            cs[t * (head_dim as usize) + half + c] = theta.sin();
+        }
+    }
+    let csb = f32_slice_to_bytes(&cs);
+    let cu: Vec<i32> = (0..=batch)
+        .map(|b| (b * patches_per_image) as i32)
+        .collect();
+    let cub = i32_slice_to_bytes(&cu);
+
+    let stream = backend.stream_create()?;
+    let q_buf = backend.malloc(qb.len())?;
+    let k_buf = backend.malloc(kb.len())?;
+    let v_buf = backend.malloc(vb.len())?;
+    let cs_buf = backend.malloc(csb.len())?;
+    let cu_buf = backend.malloc(cub.len())?;
+    let out_buf = backend.malloc(qb.len())?;
+    backend.memcpy_h2d_sync(&q_buf, &qb, &stream)?;
+    backend.memcpy_h2d_sync(&k_buf, &kb, &stream)?;
+    backend.memcpy_h2d_sync(&v_buf, &vb, &stream)?;
+    backend.memcpy_h2d_sync(&cs_buf, &csb, &stream)?;
+    backend.memcpy_h2d_sync(&cu_buf, &cub, &stream)?;
+    backend.zero_device_buf(&out_buf, &stream)?;
+
+    let mut tq = HgTensor::row_major_3d(q_buf.ptr, total, n_heads, head_dim, HG_BF16);
+    let mut tk = HgTensor::row_major_3d(k_buf.ptr, total, n_heads, head_dim, HG_BF16);
+    let tv = HgTensor::row_major_3d(v_buf.ptr, total, n_heads, head_dim, HG_BF16);
+    let tcs = HgTensor::row_major_2d(cs_buf.ptr, total, head_dim, HG_F32);
+    let tcu = HgTensor::row_major_1d(cu_buf.ptr, batch + 1, HG_I32);
+    let mut tout = HgTensor::row_major_3d(out_buf.ptr, total, n_heads, head_dim, HG_BF16);
+
+    let rope_fn = backend
+        .vt()
+        .vision_rope_2d
+        .ok_or_else(|| anyhow::anyhow!("vision_rope_2d is NULL"))?;
+    let attn_ws_fn = backend
+        .vt()
+        .vision_attn_varlen_workspace
+        .ok_or_else(|| anyhow::anyhow!("vision_attn_varlen_workspace is NULL"))?;
+    let attn_fn = backend
+        .vt()
+        .vision_attn_varlen
+        .ok_or_else(|| anyhow::anyhow!("vision_attn_varlen is NULL"))?;
+
+    let rope_q = HgVisionRope2dArgs {
+        x: &mut tq,
+        cos_sin_cache: &tcs,
+        seqlen_offset: 0,
+        interleaved: 0,
+    };
+    let rope_k = HgVisionRope2dArgs {
+        x: &mut tk,
+        cos_sin_cache: &tcs,
+        seqlen_offset: 0,
+        interleaved: 0,
+    };
+    backend.check(unsafe { rope_fn(&rope_q, ptr::null_mut(), 0, stream.ptr) }, "vision_rope_2d(q)")?;
+    backend.check(unsafe { rope_fn(&rope_k, ptr::null_mut(), 0, stream.ptr) }, "vision_rope_2d(k)")?;
+
+    let attn_args = HgVisionAttnArgs {
+        q: &tq,
+        k: &tk,
+        v: &tv,
+        cu_seqlens: &tcu,
+        out: &mut tout,
+        softmax_scale: (head_dim as f32).powf(-0.5),
+        is_causal: 0,
+    };
+    let mut ws_bytes = 0usize;
+    backend.check(unsafe { attn_ws_fn(&attn_args, &mut ws_bytes) }, "vision_attn_varlen_workspace")?;
+    let ws = backend.malloc(ws_bytes)?;
+    backend.check(
+        unsafe { attn_fn(&attn_args, ws.ptr, ws.bytes, stream.ptr) },
+        "vision_attn_varlen",
+    )?;
+    stream.sync()?;
+
+    let mut out_bytes = vec![0u8; qb.len()];
+    backend.memcpy_d2h_sync(&mut out_bytes, &out_buf, &stream)?;
+    let hash = sha256_bytes(&out_bytes);
+    Ok((bf16_bytes_to_f32(&out_bytes), hash))
 }

@@ -284,6 +284,16 @@ static const hg_vtable_t kVendorTemplateVtable = {
     .sampling_top2 = nullptr,
     .sampling_sample_workspace = nullptr,
     .sampling_sample = nullptr,
+
+    // Phase 2 optional extension slots (NULL = skipped cleanly on Phase 1 backends)
+    .engram_gate_workspace = nullptr,
+    .engram_gate = nullptr,
+    .draft_confidence_workspace = nullptr,
+    .draft_confidence = nullptr,
+    .vision_rope_2d_workspace = nullptr,
+    .vision_rope_2d = nullptr,
+    .vision_attn_varlen_workspace = nullptr,
+    .vision_attn_varlen = nullptr,
 };
 
 }  // namespace hg_vendor
