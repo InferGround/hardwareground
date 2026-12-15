@@ -2,7 +2,7 @@
 
 **Executable Operator Contract & Automated Compliance Test Suite (CTS) for InferGround**
 
-[中文 README](README.zh-CN.md) | [Vendor Onboarding Guide](docs/VENDOR_ONBOARDING.md) | [8×B200 Reference Scorecard](reports/b200-dsv41f-v1.md)
+[中文 README](README.zh-CN.md) | [**Partner Technical Handbook (完整中文技术手册)**](docs/handbook/README.md) | [Vendor Quickstart](docs/VENDOR_ONBOARDING.md) | [8×B200 Reference Scorecard](reports/b200-dsv41f-v1.md)
 
 HardwareGround narrows frontier LLM and multimodal video model kernel and runtime requirements (`spec/dsv41f/v1`, `spec/glm53/v1`, `spec/hy4/v1`, `spec/mxh3/v1`) into a single hardware-neutral **pure C99 ABI** (`spec/dsv41f/v1/hg_abi.h`), paired with:
 

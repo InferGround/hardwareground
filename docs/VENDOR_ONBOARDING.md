@@ -1,6 +1,6 @@
 # HardwareGround Vendor Onboarding Guide (`dsv41f/v1`)
 
-> 中文说明：本文档面向新硬件 / 国产 AI 芯片厂商工程师，指导如何基于 `backends/template-vendor/` 在私有仓库中实现 `spec/dsv41f/v1/hg_abi.h`，通过三道自动化验收门并产出与 8×B200 标杆同口径的 Roofline 成绩单。
+> 中文说明：本文档为 30 分钟快速接入清单；如果您对大模型 / 视频模型架构、量化格式、Roofline 指标或算子底层数学原理尚不熟悉，请优先阅读 [**合作伙伴完整技术手册（`docs/handbook/`）**](handbook/README.md)。
 
 ---
 
