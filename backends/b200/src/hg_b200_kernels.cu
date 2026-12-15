@@ -90,6 +90,53 @@ __global__ void pack_sf_to_tma_i32_kernel(const uint8_t* __restrict__ u8_sf,
     dst[kw_idx * ldm + row] = static_cast<int32_t>(packed);
 }
 
+__global__ void pack_sf_3d_to_tma_i32_kernel(
+    const uint8_t* __restrict__ u8_sf,
+    const float* __restrict__ f32_sf,
+    bool is_f32,
+    int64_t num_groups,
+    int64_t n,
+    int64_t kb,
+    int64_t kw,
+    int64_t gran_n,
+    int64_t sf_s0,
+    int64_t sf_s1,
+    int64_t sf_s2,
+    int64_t ldm,
+    int32_t* __restrict__ dst) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t kw_idx = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    const int64_t g = static_cast<int64_t>(blockIdx.z);
+    if (g >= num_groups || row >= ldm || kw_idx >= kw) return;
+
+    if (row >= n) {
+        dst[(g * kw + kw_idx) * ldm + row] = 0;
+        return;
+    }
+
+    const int64_t sf_row = row / gran_n;
+    const int64_t base_off = g * sf_s0 + sf_row * sf_s1;
+    uint32_t packed = 0;
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const int64_t kb_idx = kw_idx * 4 + b;
+        uint8_t byte_val = 0;
+        if (kb_idx < kb) {
+            const int64_t off = base_off + kb_idx * sf_s2;
+            if (!is_f32) {
+                byte_val = u8_sf[off];
+            } else {
+                const float v = fmaxf(fabsf(f32_sf[off]), 1e-30f);
+                const uint32_t bits = __float_as_uint(v);
+                const int32_t exp_up = static_cast<int32_t>(((bits - 1u) >> 23) + 1u);
+                byte_val = static_cast<uint8_t>(exp_up < 1 ? 1 : (exp_up > 254 ? 254 : exp_up));
+            }
+        }
+        packed |= static_cast<uint32_t>(byte_val) << (8 * b);
+    }
+    dst[(g * kw + kw_idx) * ldm + row] = static_cast<int32_t>(packed);
+}
+
 __device__ __forceinline__ float read_elem_f32(const void* ptr, int64_t off, bool is_bf16) {
     if (is_bf16) {
         const uint16_t raw = reinterpret_cast<const uint16_t*>(ptr)[off];
@@ -572,6 +619,27 @@ int32_t launch_pack_sf_to_tma_i32(const void* src_sf, int32_t scale_dtype,
         static_cast<const float*>(src_sf),
         is_f32,
         mn, kb, kw, ldm, gran_mn, sf_stride0, sf_stride1, dst_i32);
+    HG_CUDA_CHECK(cudaGetLastError());
+    return HG_OK;
+}
+
+int32_t launch_pack_sf_3d_to_tma_i32(const void* src_sf, int32_t scale_dtype,
+                                     int64_t num_groups, int64_t n, int64_t kb, int64_t gran_n,
+                                     int64_t sf_stride0, int64_t sf_stride1, int64_t sf_stride2,
+                                     int32_t* dst_i32, int64_t ldm, void* stream) {
+    if (!src_sf || !dst_i32) {
+        return failf(HG_ERR_INVALID, "pack_sf_3d_to_tma_i32: null pointer");
+    }
+    const int64_t kw = ceil_div_i64(kb, 4);
+    const dim3 block(32, 8);
+    const dim3 grid(static_cast<unsigned>(ceil_div_i64(ldm, 32)),
+                    static_cast<unsigned>(ceil_div_i64(kw, 8)),
+                    static_cast<unsigned>(num_groups));
+    pack_sf_3d_to_tma_i32_kernel<<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint8_t*>(src_sf),
+        static_cast<const float*>(src_sf),
+        scale_dtype == HG_F32,
+        num_groups, n, kb, kw, gran_n, sf_stride0, sf_stride1, sf_stride2, ldm, dst_i32);
     HG_CUDA_CHECK(cudaGetLastError());
     return HG_OK;
 }

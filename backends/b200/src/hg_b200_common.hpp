@@ -55,6 +55,10 @@ int32_t launch_pack_sf_to_tma_i32(const void* src_sf, int32_t scale_dtype,
                                   int64_t mn, int64_t kb, int64_t gran_mn,
                                   int64_t sf_stride0, int64_t sf_stride1,
                                   int32_t* dst_i32, int64_t ldm, void* stream);
+int32_t launch_pack_sf_3d_to_tma_i32(const void* src_sf, int32_t scale_dtype,
+                                     int64_t num_groups, int64_t n, int64_t kb, int64_t gran_n,
+                                     int64_t sf_stride0, int64_t sf_stride1, int64_t sf_stride2,
+                                     int32_t* dst_i32, int64_t ldm, void* stream);
 
 int32_t launch_rmsnorm_quant_cuda(const hg_rmsnorm_quant_args_t* args, void* stream);
 
@@ -81,9 +85,18 @@ int32_t launch_moe_psum_scatter_cuda(const hg_tensor_t* x, const hg_tensor_t* ex
                                      int64_t num_experts, int64_t mk_align,
                                      void* x_pad_bf16, int32_t* psum_layout, int32_t* orig_to_padded,
                                      void* stream);
+int32_t launch_moe_psum_scatter_fp8_cuda(const hg_tensor_t* x, const hg_tensor_t* expert_offsets,
+                                         int64_t num_experts, int64_t mk_align, int64_t m_cap,
+                                         void* x_pad_fp8, int32_t* sfa_x_tma,
+                                         int32_t* psum_layout, int32_t* orig_to_padded,
+                                         void* stream);
 int32_t launch_moe_swiglu_active_cuda(const void* gate_up_bf16, const int32_t* orig_to_padded,
                                       int64_t total_tokens, int64_t inter, bool interleaved,
                                       float swiglu_limit, void* act_bf16, void* stream);
+int32_t launch_moe_swiglu_quant_fp8_active_cuda(const void* gate_up_bf16, const int32_t* orig_to_padded,
+                                                int64_t total_tokens, int64_t m_cap, int64_t inter,
+                                                bool interleaved, float swiglu_limit,
+                                                void* act_fp8, int32_t* sfa_act_tma, void* stream);
 int32_t launch_moe_unpad_active_cuda(const void* out_pad_bf16, const int32_t* orig_to_padded,
                                      int64_t total_tokens, int64_t hidden,
                                      hg_tensor_t* out, void* stream);

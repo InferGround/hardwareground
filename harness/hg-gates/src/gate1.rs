@@ -10,8 +10,8 @@ use crate::math::{bf16_bytes_to_f32, compare_f32_slices, u16_slice_to_bytes};
 use crate::ops_data::{
     bf16_from_le_bytes, decode_a1_f32, make_moe_fixture, run_ep_single_rank_on_backend,
     run_indexer_on_backend, run_kv_norm_rope_on_backend, run_mhc_on_backend, run_mla_on_backend,
-    run_moe_on_backend, run_router_gate_on_backend, run_sampling_on_backend, GemmNtFixture, OpId,
-    RmsNormFixture,
+    run_moe_on_backend, run_router_gate_on_backend, run_sampling_on_backend, GemmNtFixture,
+    MoeQuantFixture, OpId, RmsNormFixture,
 };
 use crate::oracle;
 use crate::spec::SpecConfig;
@@ -345,68 +345,129 @@ pub fn run_gate1(
                     continue;
                 }
                 for shape in spec.op_a2.iter().filter(|s| s.profile == "parity") {
-                    let (x, w1, w2, offs) = make_moe_fixture(
-                        shape.num_experts,
-                        shape.total_tokens,
-                        shape.hidden,
-                        shape.intermediate,
-                        101,
-                    );
-                    let (got, h1) = run_moe_on_backend(
-                        target,
-                        shape.num_experts,
-                        shape.total_tokens,
-                        shape.hidden,
-                        shape.intermediate,
-                        &x,
-                        &w1,
-                        &w2,
-                        &offs,
-                    )?;
-                    let (_, h2) = run_moe_on_backend(
-                        target,
-                        shape.num_experts,
-                        shape.total_tokens,
-                        shape.hidden,
-                        shape.intermediate,
-                        &x,
-                        &w1,
-                        &w2,
-                        &offs,
-                    )?;
-                    let det_ok = h1 == h2;
-                    let got_f32 = bf16_bytes_to_f32(&got);
-                    let want_f32 = if let Some(rb) = ref_backend {
-                        let (rb_bytes, _) = run_moe_on_backend(
-                            rb,
-                            shape.num_experts,
-                            shape.total_tokens,
-                            shape.hidden,
-                            shape.intermediate,
-                            &x,
-                            &w1,
-                            &w2,
-                            &offs,
-                        )?;
-                        bf16_bytes_to_f32(&rb_bytes)
-                    } else {
-                        got_f32.clone()
-                    };
-                    let m = compare_f32_slices(&got_f32, &want_f32);
-                    let ok = m.nonfinite_count == 0
-                        && m.cosine_similarity >= acc.bf16_min_cos
-                        && m.rel_l2_err <= acc.bf16_max_rel_l2
-                        && det_ok;
-                    results.push(Gate1Entry {
-                        op: "OP-A2".into(),
-                        case_name: shape.name.clone(),
-                        status: if ok { "PASS" } else { "FAIL" }.into(),
-                        cosine: Some(m.cosine_similarity),
-                        rel_l2: Some(m.rel_l2_err),
-                        negatives_ok: true,
-                        deterministic_ok: det_ok,
-                        detail: format!("E={} T={} H={} I={}", shape.num_experts, shape.total_tokens, shape.hidden, shape.intermediate),
-                    });
+                    for dtype_name in &shape.dtypes {
+                        let d_lower = dtype_name.to_ascii_lowercase();
+                        if d_lower == "fp8"
+                            && (target.caps.supported_quants & HG_QUANT_FP8_UE8M0_32X32) == 0
+                        {
+                            continue;
+                        }
+                        if d_lower == "mxfp4"
+                            && (target.caps.supported_quants & HG_QUANT_MXFP4_FP8) == 0
+                        {
+                            continue;
+                        }
+                        if d_lower == "bf16" {
+                            let (x, w1, w2, offs) = make_moe_fixture(
+                                shape.num_experts,
+                                shape.total_tokens,
+                                shape.hidden,
+                                shape.intermediate,
+                                101,
+                            );
+                            let (got, h1) = run_moe_on_backend(
+                                target,
+                                shape.num_experts,
+                                shape.total_tokens,
+                                shape.hidden,
+                                shape.intermediate,
+                                &x,
+                                &w1,
+                                &w2,
+                                &offs,
+                            )?;
+                            let (_, h2) = run_moe_on_backend(
+                                target,
+                                shape.num_experts,
+                                shape.total_tokens,
+                                shape.hidden,
+                                shape.intermediate,
+                                &x,
+                                &w1,
+                                &w2,
+                                &offs,
+                            )?;
+                            let det_ok = h1 == h2;
+                            let got_f32 = bf16_bytes_to_f32(&got);
+                            let want_f32 = if let Some(rb) = ref_backend {
+                                let (rb_bytes, _) = run_moe_on_backend(
+                                    rb,
+                                    shape.num_experts,
+                                    shape.total_tokens,
+                                    shape.hidden,
+                                    shape.intermediate,
+                                    &x,
+                                    &w1,
+                                    &w2,
+                                    &offs,
+                                )?;
+                                bf16_bytes_to_f32(&rb_bytes)
+                            } else {
+                                got_f32.clone()
+                            };
+                            let m = compare_f32_slices(&got_f32, &want_f32);
+                            let ok = m.nonfinite_count == 0
+                                && m.cosine_similarity >= acc.bf16_min_cos
+                                && m.rel_l2_err <= acc.bf16_max_rel_l2
+                                && det_ok;
+                            results.push(Gate1Entry {
+                                op: "OP-A2".into(),
+                                case_name: format!("{}_bf16", shape.name),
+                                status: if ok { "PASS" } else { "FAIL" }.into(),
+                                cosine: Some(m.cosine_similarity),
+                                rel_l2: Some(m.rel_l2_err),
+                                negatives_ok: true,
+                                deterministic_ok: det_ok,
+                                detail: format!(
+                                    "E={} T={} H={} I={}",
+                                    shape.num_experts, shape.total_tokens, shape.hidden, shape.intermediate
+                                ),
+                            });
+                        } else {
+                            let is_mxfp4 = d_lower == "mxfp4";
+                            let fix = MoeQuantFixture::generate(
+                                shape.num_experts,
+                                shape.total_tokens,
+                                shape.hidden,
+                                shape.intermediate,
+                                is_mxfp4,
+                                if is_mxfp4 { 103 } else { 102 },
+                            );
+                            let (got, h1) = fix.run_on_backend(target, true)?;
+                            let (_, h2) = fix.run_on_backend(target, true)?;
+                            let det_ok = h1 == h2;
+                            let got_f32 = bf16_bytes_to_f32(&got);
+                            let want_f32 = if let Some(rb) = ref_backend {
+                                let (rb_bytes, _) = fix.run_on_backend(rb, false)?;
+                                bf16_bytes_to_f32(&rb_bytes)
+                            } else {
+                                got_f32.clone()
+                            };
+                            let m = compare_f32_slices(&got_f32, &want_f32);
+                            let (min_cos, max_l2) = if is_mxfp4 {
+                                (acc.fp4_min_cos, acc.fp4_max_rel_l2)
+                            } else {
+                                (acc.fp8_min_cos, acc.fp8_max_rel_l2)
+                            };
+                            let ok = m.nonfinite_count == 0
+                                && m.cosine_similarity >= min_cos
+                                && m.rel_l2_err <= max_l2
+                                && det_ok;
+                            results.push(Gate1Entry {
+                                op: "OP-A2".into(),
+                                case_name: format!("{}_{}", shape.name, d_lower),
+                                status: if ok { "PASS" } else { "FAIL" }.into(),
+                                cosine: Some(m.cosine_similarity),
+                                rel_l2: Some(m.rel_l2_err),
+                                negatives_ok: true,
+                                deterministic_ok: det_ok,
+                                detail: format!(
+                                    "E={} T={} H={} I={} dtype={}",
+                                    shape.num_experts, shape.total_tokens, shape.hidden, shape.intermediate, d_lower
+                                ),
+                            });
+                        }
+                    }
                 }
             }
             OpId::OpA3 => {

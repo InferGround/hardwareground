@@ -577,6 +577,238 @@ pub fn run_moe_on_backend(
     Ok((out, hash))
 }
 
+pub struct MoeQuantFixture {
+    pub num_experts: i64,
+    pub total_tokens: i64,
+    pub hidden: i64,
+    pub intermediate: i64,
+    pub is_mxfp4: bool,
+    pub x_bytes: Vec<u8>,
+    pub sfx_bytes: Vec<u8>,
+    pub w1_bytes: Vec<u8>,
+    pub sfw1_bytes: Vec<u8>,
+    pub w2_bytes: Vec<u8>,
+    pub sfw2_bytes: Vec<u8>,
+    pub offsets: Vec<i32>,
+}
+
+impl MoeQuantFixture {
+    pub fn generate(
+        num_experts: i64,
+        total_tokens: i64,
+        hidden: i64,
+        intermediate: i64,
+        is_mxfp4: bool,
+        seed: u64,
+    ) -> Self {
+        let mut rng = Rng::new(seed);
+        /* 16 valid finite FP8 E4M3 codes in [-1.5, 1.5] for fast deterministic generation. */
+        let e4m3_lut: [u8; 16] = [
+            0xbc, 0xb8, 0xb4, 0xb0, 0xa8, 0xa0, 0x98, 0x00,
+            0x18, 0x20, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c,
+        ];
+        /* UE8M0 scale exponents in {-5, -4, -3, -2} -> bytes {122, 123, 124, 125}. */
+        let sf_lut: [u8; 4] = [122, 123, 124, 125];
+
+        let fill_lut = |rng: &mut Rng, len: usize, lut: &[u8]| -> Vec<u8> {
+            let mask = lut.len() - 1;
+            let mut out = vec![0u8; len];
+            let mut i = 0usize;
+            while i < len {
+                let mut w = rng.next_u64();
+                let take = (len - i).min(8);
+                for j in 0..take {
+                    out[i + j] = lut[(w as usize) & mask];
+                    w >>= 8;
+                }
+                i += take;
+            }
+            out
+        };
+
+        let fill_fp4_packed = |rng: &mut Rng, len: usize| -> Vec<u8> {
+            let mut out = vec![0u8; len];
+            let mut i = 0usize;
+            while i < len {
+                let b = rng.next_u64().to_le_bytes();
+                let take = (len - i).min(8);
+                out[i..i + take].copy_from_slice(&b[..take]);
+                i += take;
+            }
+            out
+        };
+
+        let kb_h = (hidden / 32) as usize;
+        let kb_i = (intermediate / 32) as usize;
+        let x_bytes = fill_lut(&mut rng, (total_tokens * hidden) as usize, &e4m3_lut);
+        let sfx_bytes = fill_lut(&mut rng, (total_tokens as usize) * kb_h, &sf_lut);
+
+        let w1_cols = if is_mxfp4 { hidden / 2 } else { hidden };
+        let w2_cols = if is_mxfp4 { intermediate / 2 } else { intermediate };
+        let w1_len = (num_experts * 2 * intermediate * w1_cols) as usize;
+        let w2_len = (num_experts * hidden * w2_cols) as usize;
+
+        let w1_bytes = if is_mxfp4 {
+            fill_fp4_packed(&mut rng, w1_len)
+        } else {
+            fill_lut(&mut rng, w1_len, &e4m3_lut)
+        };
+        let w2_bytes = if is_mxfp4 {
+            fill_fp4_packed(&mut rng, w2_len)
+        } else {
+            fill_lut(&mut rng, w2_len, &e4m3_lut)
+        };
+        let sfw1_bytes = fill_lut(
+            &mut rng,
+            (num_experts * 2 * intermediate) as usize * kb_h,
+            &sf_lut,
+        );
+        let sfw2_bytes = fill_lut(
+            &mut rng,
+            (num_experts * hidden) as usize * kb_i,
+            &sf_lut,
+        );
+
+        let mut offsets = vec![0i32; (num_experts + 1) as usize];
+        let base = total_tokens / num_experts;
+        let rem = total_tokens % num_experts;
+        let mut cur = 0i32;
+        for e in 0..(num_experts as usize) {
+            offsets[e] = cur;
+            cur += (base + if (e as i64) < rem { 1 } else { 0 }) as i32;
+        }
+        offsets[num_experts as usize] = cur;
+
+        Self {
+            num_experts,
+            total_tokens,
+            hidden,
+            intermediate,
+            is_mxfp4,
+            x_bytes,
+            sfx_bytes,
+            w1_bytes,
+            sfw1_bytes,
+            w2_bytes,
+            sfw2_bytes,
+            offsets,
+        }
+    }
+
+    pub fn run_on_backend(&self, backend: &LoadedBackend, use_repack: bool) -> Result<(Vec<u8>, String)> {
+        let stream = backend.stream_create()?;
+        let ob = i32_slice_to_bytes(&self.offsets);
+        let x_buf = backend.malloc(self.x_bytes.len())?;
+        let sfx_buf = backend.malloc(self.sfx_bytes.len())?;
+        let w1_buf = backend.malloc(self.w1_bytes.len())?;
+        let sfw1_buf = backend.malloc(self.sfw1_bytes.len())?;
+        let w2_buf = backend.malloc(self.w2_bytes.len())?;
+        let sfw2_buf = backend.malloc(self.sfw2_bytes.len())?;
+        let off_buf = backend.malloc(ob.len())?;
+        let out_bytes_len = (self.total_tokens * self.hidden * 2) as usize;
+        let out_buf = backend.malloc(out_bytes_len)?;
+
+        backend.memcpy_h2d_sync(&x_buf, &self.x_bytes, &stream)?;
+        backend.memcpy_h2d_sync(&sfx_buf, &self.sfx_bytes, &stream)?;
+        backend.memcpy_h2d_sync(&w1_buf, &self.w1_bytes, &stream)?;
+        backend.memcpy_h2d_sync(&sfw1_buf, &self.sfw1_bytes, &stream)?;
+        backend.memcpy_h2d_sync(&w2_buf, &self.w2_bytes, &stream)?;
+        backend.memcpy_h2d_sync(&sfw2_buf, &self.sfw2_bytes, &stream)?;
+        backend.memcpy_h2d_sync(&off_buf, &ob, &stream)?;
+        backend.zero_device_buf(&out_buf, &stream)?;
+
+        let kb_h = self.hidden / 32;
+        let kb_i = self.intermediate / 32;
+        let w_dtype = if self.is_mxfp4 { HG_MXFP4 } else { HG_FP8_E4M3 };
+        let w1_cols = if self.is_mxfp4 { self.hidden / 2 } else { self.hidden };
+        let w2_cols = if self.is_mxfp4 { self.intermediate / 2 } else { self.intermediate };
+
+        let mut tx = HgTensor::row_major_2d(x_buf.ptr, self.total_tokens, self.hidden, HG_FP8_E4M3);
+        tx.scale_data = sfx_buf.ptr;
+        tx.scale_ndim = 2;
+        tx.scale_dtype = HG_UE8M0;
+        tx.scale_shape[0] = self.total_tokens;
+        tx.scale_shape[1] = kb_h;
+        tx.scale_stride[0] = kb_h;
+        tx.scale_stride[1] = 1;
+
+        let mut tw1 = HgTensor::row_major_3d(
+            w1_buf.ptr,
+            self.num_experts,
+            2 * self.intermediate,
+            w1_cols,
+            w_dtype,
+        );
+        tw1.scale_data = sfw1_buf.ptr;
+        tw1.scale_ndim = 3;
+        tw1.scale_dtype = HG_UE8M0;
+        tw1.scale_shape[0] = self.num_experts;
+        tw1.scale_shape[1] = 2 * self.intermediate;
+        tw1.scale_shape[2] = kb_h;
+        tw1.scale_stride[0] = 2 * self.intermediate * kb_h;
+        tw1.scale_stride[1] = kb_h;
+        tw1.scale_stride[2] = 1;
+
+        let mut tw2 = HgTensor::row_major_3d(
+            w2_buf.ptr,
+            self.num_experts,
+            self.hidden,
+            w2_cols,
+            w_dtype,
+        );
+        tw2.scale_data = sfw2_buf.ptr;
+        tw2.scale_ndim = 3;
+        tw2.scale_dtype = HG_UE8M0;
+        tw2.scale_shape[0] = self.num_experts;
+        tw2.scale_shape[1] = self.hidden;
+        tw2.scale_shape[2] = kb_i;
+        tw2.scale_stride[0] = self.hidden * kb_i;
+        tw2.scale_stride[1] = kb_i;
+        tw2.scale_stride[2] = 1;
+
+        let repacked1 = if use_repack {
+            maybe_repack_weight(backend, &tw1, HG_OP_MOE_GROUPED_GEMM, &stream)?
+        } else {
+            None
+        };
+        let repacked2 = if use_repack {
+            maybe_repack_weight(backend, &tw2, HG_OP_MOE_GROUPED_GEMM, &stream)?
+        } else {
+            None
+        };
+        let w1_arg = repacked1.as_ref().map_or(&tw1, |r| &r.tensor);
+        let w2_arg = repacked2.as_ref().map_or(&tw2, |r| &r.tensor);
+
+        let toff = HgTensor::row_major_1d(off_buf.ptr, self.num_experts + 1, HG_I32);
+        let mut tout = HgTensor::row_major_2d(out_buf.ptr, self.total_tokens, self.hidden, HG_BF16);
+
+        let ws_fn = backend
+            .vt()
+            .moe_grouped_gemm_workspace
+            .ok_or_else(|| anyhow::anyhow!("moe_grouped_gemm_workspace is NULL"))?;
+        let run_fn = backend
+            .vt()
+            .moe_grouped_gemm
+            .ok_or_else(|| anyhow::anyhow!("moe_grouped_gemm is NULL"))?;
+        let mut ws_bytes = 0usize;
+        backend.check(
+            unsafe { ws_fn(&tx, w1_arg, w2_arg, &toff, &tout, &mut ws_bytes) },
+            "moe_grouped_gemm_workspace",
+        )?;
+        let ws = backend.malloc(ws_bytes)?;
+        backend.check(
+            unsafe { run_fn(&tx, w1_arg, w2_arg, &toff, &mut tout, 10.0, ws.ptr, ws.bytes, stream.ptr) },
+            "moe_grouped_gemm",
+        )?;
+        stream.sync()?;
+
+        let mut out_bytes = vec![0u8; out_bytes_len];
+        backend.memcpy_d2h_sync(&mut out_bytes, &out_buf, &stream)?;
+        let hash = sha256_bytes(&out_bytes);
+        Ok((out_bytes, hash))
+    }
+}
+
 pub fn run_mla_on_backend(
     backend: &LoadedBackend,
     is_decode: bool,

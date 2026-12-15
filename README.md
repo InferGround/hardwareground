@@ -17,21 +17,21 @@ HardwareGround narrows a frontier LLM's kernel and runtime requirements (`DeepSe
 
 ## 8×B200 Pure-Source Reference Scorecard (`dsv41f/v1`)
 
-Measured on `NVIDIA B200` (`sm_100a` ×8, broker job `20261214-232222-5769`; full reports in [reports/b200-dsv41f-v1.md](reports/b200-dsv41f-v1.md) and [reports/b200-anti-drift-v1.md](reports/b200-anti-drift-v1.md)):
+Measured on `NVIDIA B200` (`sm_100a` ×8, broker job `20261215-072855-6042`; full reports in [reports/b200-dsv41f-v1.md](reports/b200-dsv41f-v1.md) and [reports/b200-anti-drift-v1.md](reports/b200-anti-drift-v1.md)):
 
-- **Overall Verdict**: **PASS** — **29/29 Gate 1 PASS**, **12/12 Gate 2 PASS** (`0 B` hot-path delta, `3.25–13.56 us` host launch across all 10 ops, 100× Graph Replay exact, 8-process 8-GPU NVLink P2P EP8 PASS, `ldd_b200_pure_source` PASS), **6/6 Chained Anti-Drift PASS**
+- **Overall Verdict**: **PASS** — **31/31 Gate 1 PASS** (incl. `OP-A2` `BF16` / `FP8×FP8` / `FP8×MXFP4`), **14/14 Gate 2 PASS** (`0 B` hot-path delta, `4.04–11.66 us` host launch across all ops, 100× Graph Replay exact, 8-process 8-GPU NVLink P2P EP8 PASS, `ldd_b200_pure_source` PASS), **6/6 Chained Anti-Drift PASS**
 - **Empirical Baselines**:
-  - `beta_peak` (`RT-04`): **`6763.19 GB/s`**
-  - `F_peak` BF16 / FP8 (`OP-A1`): **`1630.24 / 2994.59 TFLOPS`**
-  - `B_comm` (`RT-05`, GPU 0↔1 NVLink P2P): **uni `709.74 GB/s` / bi `1137.59 GB/s` / 4 KB lat `3.65 us`**
+  - `beta_peak` (`RT-04`): **`6818.16 GB/s`**
+  - `F_peak` BF16 / FP8 (`OP-A1`): **`1634.41 / 2986.93 TFLOPS`**
+  - `B_comm` (`RT-05`, GPU 0↔1 NVLink P2P): **uni `710.37 GB/s` / bi `1216.94 GB/s` / 4 KB lat `3.33 us`**
 - **Selected Roofline Highlights**:
-  - `OP-A1` `decode_m192_lmhead_bf16 / fp8`: `6183.63 GB/s (91.4% MBU)` / `5978.93 GB/s (88.4% MBU)`
-  - `OP-A1` `prefill_m8192_qkv_fpeak_bf16 / fp8`: `1633.42 TFLOPS (100.0% MFU)` / `2992.59 TFLOPS (99.9% MFU)`
-  - `OP-A2` `moe_decode_t192_skew2x` / `moe_prefill_t12288`: `6053.55 GB/s (89.5% MBU)` / `944.52 TFLOPS (57.9% MFU)`
-  - `OP-A3` `mla_prefill_packed2048`: `3035.17 GB/s (44.9% MBU)`, `310.80 TFLOPS`
-  - `OP-A4` `indexer_sq32_kv16384`: `57.62 us` (`74.54 TFLOPS`, SM100 Tensor Core `Q@K^T` + vendor `DeepSelect`)
-  - `OP-B1` `rmsnorm_m8192_d5120_fp8`: `73.34 us` (`5164.82 GB/s`, `76.4% MBU`)
-  - `OP-B4` `mhc_m8192_d5120`: `6240.46 GB/s (92.3% MBU)`
+  - `OP-A1` `decode_m192_lmhead_bf16 / fp8`: `6183.63 GB/s` / `5978.93 GB/s` (~`90% MBU`), `prefill_m8192_qkv_fpeak_bf16 / fp8`: `1633.61 TFLOPS (100.0% MFU)` / `2985.27 TFLOPS (99.9% MFU)`
+  - `OP-A2` `moe_decode_t192_skew2x` (`bf16 / fp8 / mxfp4`): `563.07 us (88.6% MBU)` / **`301.26 us (85.4% MBU, 5824.7 GB/s)`** / **`212.85 us (62.4% MBU, 4253.8 GB/s)`**
+  - `OP-A2` `moe_prefill_t12288` (`bf16 / fp8 / mxfp4`): `935.92 us (929.3 TFLOPS)` / **`595.63 us (1460.2 TFLOPS)`** / **`535.86 us (1623.1 TFLOPS)`**
+  - `OP-A3` `mla_prefill_packed2048`: **`262.69 us`** (`5109.40 GB/s`, **`74.9% MBU`**, `523.20 TFLOPS`)
+  - `OP-A4` `indexer_sq32_kv16384`: **`58.22 us`** (`73.77 TFLOPS`, SM100 Tensor Core `Q@K^T` + vendor `DeepSelect`)
+  - `OP-B1` `rmsnorm_m8192_d5120_fp8`: **`74.13 us`** (`5110.19 GB/s`, **`74.9% MBU`**)
+  - `OP-B4` `mhc_m8192_d5120`: **`187.94 us`** (`6248.96 GB/s`, **`91.7% MBU`**)
 
 ## Quick Start (CPU-Only Sandbox)
 

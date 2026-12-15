@@ -303,6 +303,256 @@ void launch_m_grouped_bf16_psum_cached(
         tensor_map_a, tensor_map_b, tensor_map_cd);
 }
 
+struct MGroupedFp8Fp4Key {
+    int num_groups;
+    int m;
+    int n;
+    int k;
+    int a_dtype;
+    int b_dtype;
+    int cd_dtype;
+    int expected_m;
+    bool operator==(const MGroupedFp8Fp4Key& o) const {
+        return num_groups == o.num_groups && m == o.m && n == o.n && k == o.k &&
+               a_dtype == o.a_dtype && b_dtype == o.b_dtype &&
+               cd_dtype == o.cd_dtype && expected_m == o.expected_m;
+    }
+};
+
+struct MGroupedFp8Fp4KeyHash {
+    size_t operator()(const MGroupedFp8Fp4Key& key) const {
+        size_t h = static_cast<size_t>(key.num_groups);
+        h = (h * 1315423911u) ^ static_cast<size_t>(key.m);
+        h = (h * 1315423911u) ^ static_cast<size_t>(key.n);
+        h = (h * 1315423911u) ^ static_cast<size_t>(key.k);
+        h = (h * 1315423911u) ^ static_cast<size_t>(key.a_dtype);
+        h = (h * 1315423911u) ^ static_cast<size_t>(key.b_dtype);
+        h = (h * 1315423911u) ^ static_cast<size_t>(key.cd_dtype);
+        h = (h * 1315423911u) ^ static_cast<size_t>(key.expected_m);
+        return h;
+    }
+};
+
+struct CachedFp8Fp4MGroupedEntry {
+    deep_gemm::GemmConfig config;
+    deep_jit::cuda::LaunchOptions options;
+    DeepGemmKernelHandle kernel;
+    int sf_block_mn_a;
+    int sf_block_mn_b;
+    int sf_block_k;
+    bool is_mxf4_mma;
+    /* 1-slot TMA descriptor cache keyed by all buffer pointers and strides. */
+    bool tma_valid = false;
+    const void* last_a = nullptr;
+    const void* last_b = nullptr;
+    const void* last_sfa = nullptr;
+    const void* last_sfb = nullptr;
+    const void* last_d = nullptr;
+    int last_sa = 0;
+    int last_sb = 0;
+    int last_sd = 0;
+    int last_ssfa = 0;
+    int last_ssfb = 0;
+    CUtensorMap tm_a{};
+    CUtensorMap tm_b{};
+    CUtensorMap tm_sfa{};
+    CUtensorMap tm_sfb{};
+    CUtensorMap tm_cd{};
+};
+
+std::mutex g_mgrouped_fp8_cache_mu;
+std::unordered_map<MGroupedFp8Fp4Key, CachedFp8Fp4MGroupedEntry, MGroupedFp8Fp4KeyHash> g_mgrouped_fp8_cache;
+
+void launch_m_grouped_fp8_fp4_psum_cached(
+    const torch::Tensor& a, const torch::Tensor& sfa,
+    const torch::Tensor& b, const torch::Tensor& sfb,
+    const torch::Tensor& d,
+    void* psum_layout,
+    int num_groups, int m, int n, int k, int expected_m) {
+    static const auto kIdentityEpilogue = std::make_shared<deep_gemm::IdentityEpilogue>();
+    const MGroupedFp8Fp4Key key{
+        num_groups, m, n, k,
+        static_cast<int>(a.scalar_type()),
+        static_cast<int>(b.scalar_type()),
+        static_cast<int>(d.scalar_type()),
+        expected_m};
+
+    const int sa = static_cast<int>(a.stride(0));
+    const int sb = static_cast<int>(b.stride(1));
+    const int sd = static_cast<int>(d.stride(0));
+    const int ssfa = static_cast<int>(sfa.stride(-1));
+    const int ssfb = static_cast<int>(sfb.stride(-1));
+
+    CachedFp8Fp4MGroupedEntry* entry = nullptr;
+    CUtensorMap tensor_map_a{};
+    CUtensorMap tensor_map_b{};
+    CUtensorMap tensor_map_sfa{};
+    CUtensorMap tensor_map_sfb{};
+    CUtensorMap tensor_map_cd{};
+    bool tma_hit = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mgrouped_fp8_cache_mu);
+        auto it = g_mgrouped_fp8_cache.find(key);
+        if (it != g_mgrouped_fp8_cache.end()) {
+            entry = &it->second;
+            if (entry->tma_valid &&
+                entry->last_a == a.data_ptr() && entry->last_b == b.data_ptr() &&
+                entry->last_sfa == sfa.data_ptr() && entry->last_sfb == sfb.data_ptr() &&
+                entry->last_d == d.data_ptr() &&
+                entry->last_sa == sa && entry->last_sb == sb && entry->last_sd == sd &&
+                entry->last_ssfa == ssfa && entry->last_ssfb == ssfb) {
+                tensor_map_a = entry->tm_a;
+                tensor_map_b = entry->tm_b;
+                tensor_map_sfa = entry->tm_sfa;
+                tensor_map_sfb = entry->tm_sfb;
+                tensor_map_cd = entry->tm_cd;
+                tma_hit = true;
+            }
+        }
+    }
+
+    if (entry == nullptr) {
+        deep_gemm::GemmDesc desc{};
+        desc.gemm_type = deep_gemm::GemmType::MGroupedContiguousWithPsumLayout;
+        desc.kernel_type = deep_gemm::KernelType::Kernel1D1D;
+        desc.m = m;
+        desc.n = n;
+        desc.k = k;
+        desc.num_groups = num_groups;
+        desc.a_dtype = a.scalar_type();
+        desc.b_dtype = b.scalar_type();
+        desc.cd_dtype = d.scalar_type();
+        desc.major_a = cute::UMMA::Major::K;
+        desc.major_b = cute::UMMA::Major::K;
+        desc.with_accumulation = false;
+        desc.num_sms = deep_gemm::runtime->get_num_sms();
+        desc.tc_util = deep_gemm::runtime->get_tc_util();
+        desc.compiled_dims = "nk";
+        desc.ensure_zero_padding = false;
+        desc.expected_m = expected_m;
+        desc.expected_n = n;
+        desc.expected_k = k;
+        desc.expected_num_groups = num_groups;
+
+        const auto config = deep_gemm::get_best_config<deep_gemm::SM100ArchSpec>(desc);
+        const auto [sf_block_mn_a, sf_block_mn_b, sf_block_k] = deep_gemm::get_sf_block_config(config, desc);
+        const bool is_mxf4_mma = desc.is_mxf4_mma();
+        const auto a_dtype_str = deep_gemm::to_string(desc.a_dtype, !is_mxf4_mma);
+        const auto b_dtype_str = deep_gemm::to_string(desc.b_dtype, !is_mxf4_mma);
+
+        const auto code = std::format(R"(
+#include <deep_gemm/impls/sm100_fp8_fp4_gemm_1d1d.cuh>
+
+using namespace deep_gemm;
+
+static void __instantiate_kernel() {{
+    auto ptr = reinterpret_cast<void*>(&sm100_fp8_fp4_gemm_1d1d_impl<
+        {}, {},
+        {}, {}, {},
+        {}, {}, {},
+        {}, {}, {},
+        {},
+        {}, {}, {},
+        {}, {},
+        {}, {},
+        {}, {},
+        {},
+        {}, {},
+        {}, {},
+        {}, {}, {},
+        {}
+    >);
+}};
+)",
+            deep_gemm::to_string(desc.major_a), deep_gemm::to_string(desc.major_b),
+            32, 32, 32,
+            deep_gemm::get_compiled_dim(desc.m, 'm', desc.compiled_dims),
+            deep_gemm::get_compiled_dim(desc.n, 'n', desc.compiled_dims),
+            deep_gemm::get_compiled_dim(desc.k, 'k', desc.compiled_dims),
+            config.layout.block_m, config.layout.block_n, config.layout.block_k,
+            desc.num_groups,
+            config.storage_config.swizzle_a_mode, config.storage_config.swizzle_b_mode, config.storage_config.swizzle_cd_mode,
+            config.pipeline_config.num_stages, config.pipeline_config.num_tma_store_stages,
+            config.launch_config.num_non_epilogue_threads, config.launch_config.num_epilogue_threads,
+            config.layout.get_cluster_size(), config.layout.cluster_n > 1,
+            config.launch_config.num_sms,
+            config.layout.swap_ab, desc.ensure_zero_padding,
+            deep_gemm::to_string(desc.gemm_type), desc.with_accumulation,
+            a_dtype_str, b_dtype_str, deep_gemm::to_string(desc.cd_dtype),
+            kIdentityEpilogue->get_epilogue_operator_type());
+
+        auto kernel = deep_gemm::jit->compile("sm100_m_grouped_fp8_fp4_gemm_psum_1d1d", code,
+                                              kIdentityEpilogue->compiler_options());
+        deep_jit::cuda::LaunchOptions opts{};
+        opts.num_smem_bytes = config.pipeline_config.smem_size;
+        opts.grid_dim = dim3(config.launch_config.num_sms, 1, 1);
+        opts.block_dim = dim3(config.launch_config.num_threads, 1, 1);
+        opts.cluster_dim = dim3(config.layout.get_cluster_size(), 1, 1);
+
+        CachedFp8Fp4MGroupedEntry new_entry{};
+        new_entry.config = config;
+        new_entry.options = opts;
+        new_entry.kernel = kernel;
+        new_entry.sf_block_mn_a = sf_block_mn_a;
+        new_entry.sf_block_mn_b = sf_block_mn_b;
+        new_entry.sf_block_k = sf_block_k;
+        new_entry.is_mxf4_mma = is_mxf4_mma;
+
+        std::lock_guard<std::mutex> lk(g_mgrouped_fp8_cache_mu);
+        auto [it, _] = g_mgrouped_fp8_cache.emplace(key, std::move(new_entry));
+        entry = &it->second;
+    }
+
+    if (!tma_hit) {
+        const auto& cfg = entry->config;
+        tensor_map_a = deep_gemm::make_tma_a_desc(
+            cute::UMMA::Major::K, a, m, k,
+            cfg.storage_config.load_block_m, cfg.layout.block_k,
+            sa, 1,
+            cfg.storage_config.swizzle_a_mode, 0, false, !entry->is_mxf4_mma);
+        tensor_map_b = deep_gemm::make_tma_b_desc(
+            cute::UMMA::Major::K, b, n, k,
+            cfg.storage_config.load_block_n, cfg.layout.block_k,
+            sb, num_groups,
+            cfg.storage_config.swizzle_b_mode, 0, false, !entry->is_mxf4_mma);
+        tensor_map_cd = deep_gemm::make_tma_cd_desc(
+            d, m, n,
+            cfg.storage_config.store_block_m, cfg.storage_config.store_block_n,
+            sd, 1,
+            cfg.storage_config.swizzle_cd_mode);
+        tensor_map_sfa = deep_gemm::make_tma_sf_desc(
+            cute::UMMA::Major::MN, sfa, m, k,
+            entry->sf_block_mn_a, 32, 1, 0, 0, false, entry->sf_block_k, ssfa);
+        tensor_map_sfb = deep_gemm::make_tma_sf_desc(
+            cute::UMMA::Major::MN, sfb, n, k,
+            entry->sf_block_mn_b, 32, num_groups, 0, 0, false, entry->sf_block_k, ssfb);
+
+        std::lock_guard<std::mutex> lk(g_mgrouped_fp8_cache_mu);
+        entry->last_a = a.data_ptr();
+        entry->last_b = b.data_ptr();
+        entry->last_sfa = sfa.data_ptr();
+        entry->last_sfb = sfb.data_ptr();
+        entry->last_d = d.data_ptr();
+        entry->last_sa = sa;
+        entry->last_sb = sb;
+        entry->last_sd = sd;
+        entry->last_ssfa = ssfa;
+        entry->last_ssfb = ssfb;
+        entry->tm_a = tensor_map_a;
+        entry->tm_b = tensor_map_b;
+        entry->tm_sfa = tensor_map_sfa;
+        entry->tm_sfb = tensor_map_sfb;
+        entry->tm_cd = tensor_map_cd;
+        entry->tma_valid = true;
+    }
+
+    deep_gemm::jit->launch(
+        entry->kernel, entry->options,
+        psum_layout, m, n, k,
+        kIdentityEpilogue->make_epilogue_operator_args(m, n),
+        tensor_map_a, tensor_map_b, tensor_map_sfa, tensor_map_sfb, tensor_map_cd);
+}
+
 bool is_dir(const std::string& p) {
     if (p.empty()) return false;
     struct stat st {};
@@ -329,7 +579,7 @@ int32_t validate_gemm_nt(const hg_tensor_t* a, const hg_tensor_t* b, const hg_te
     if (rc != HG_OK) return rc;
 
     const bool bf16_pair = (a->dtype == HG_BF16 && b->dtype == HG_BF16);
-    const bool fp8_pair = (a->dtype == HG_FP8_E4M3 && b->dtype == HG_FP8_E4M3);
+    const bool fp8_pair = (a->dtype == HG_FP8_E4M3 && (b->dtype == HG_FP8_E4M3 || b->dtype == HG_MXFP4));
     if (!bf16_pair && !fp8_pair) {
         return failf(HG_ERR_UNSUPPORTED, "gemm_nt: unsupported input dtype pair (%d, %d)", a->dtype, b->dtype);
     }
@@ -340,7 +590,9 @@ int32_t validate_gemm_nt(const hg_tensor_t* a, const hg_tensor_t* b, const hg_te
     const int64_t m = a->shape[0];
     const int64_t k = a->shape[1];
     const int64_t n = b->shape[0];
-    if (b->shape[1] != k) {
+    const bool b_fp4 = (b->dtype == HG_MXFP4);
+    const int64_t exp_b_cols = b_fp4 ? (k / 2) : k;
+    if ((b_fp4 && (k % 128 != 0)) || b->shape[1] != exp_b_cols) {
         return failf(HG_ERR_SHAPE, "gemm_nt: K mismatch (A=%lld, B=%lld)",
                      static_cast<long long>(k), static_cast<long long>(b->shape[1]));
     }
@@ -392,9 +644,12 @@ int32_t validate_moe(const hg_tensor_t* x, const hg_tensor_t* w_gate_up,
     rc = check_tensor_basic(out, "moe.out", 2);
     if (rc != HG_OK) return rc;
 
-    if (x->dtype != HG_BF16 || w_gate_up->dtype != HG_BF16 || w_down->dtype != HG_BF16 ||
-        (out->dtype != HG_BF16 && out->dtype != HG_F32)) {
-        return failf(HG_ERR_UNSUPPORTED, "moe: b200 grouped GEMM expects BF16 inputs/weights and BF16/F32 output");
+    const bool bf16_moe = (x->dtype == HG_BF16 && w_gate_up->dtype == HG_BF16 && w_down->dtype == HG_BF16);
+    const bool fp8_moe = (x->dtype == HG_FP8_E4M3 && w_gate_up->dtype == HG_FP8_E4M3 && w_down->dtype == HG_FP8_E4M3);
+    const bool fp4_moe = (x->dtype == HG_FP8_E4M3 && w_gate_up->dtype == HG_MXFP4 && w_down->dtype == HG_MXFP4);
+    if ((!bf16_moe && !fp8_moe && !fp4_moe) || (out->dtype != HG_BF16 && out->dtype != HG_F32)) {
+        return failf(HG_ERR_UNSUPPORTED,
+                     "moe: b200 grouped GEMM expects BF16, FP8xFP8, or FP8xMXFP4 operands and BF16/F32 output");
     }
     if (expert_offsets->dtype != HG_I32) {
         return failf(HG_ERR_UNSUPPORTED, "moe: expert_offsets must be I32");
@@ -407,8 +662,10 @@ int32_t validate_moe(const hg_tensor_t* x, const hg_tensor_t* w_gate_up,
         return failf(HG_ERR_SHAPE, "moe: w_gate_up shape[1]=%lld must be even", static_cast<long long>(inter2));
     }
     const int64_t inter = inter2 / 2;
-    if (w_gate_up->shape[2] != hidden ||
-        w_down->shape[0] != num_experts || w_down->shape[1] != hidden || w_down->shape[2] != inter ||
+    const int64_t exp_w1_cols = fp4_moe ? (hidden / 2) : hidden;
+    const int64_t exp_w2_cols = fp4_moe ? (inter / 2) : inter;
+    if (w_gate_up->shape[2] != exp_w1_cols ||
+        w_down->shape[0] != num_experts || w_down->shape[1] != hidden || w_down->shape[2] != exp_w2_cols ||
         expert_offsets->shape[0] != num_experts + 1 ||
         out->shape[0] != total_tokens || out->shape[1] != hidden) {
         return failf(HG_ERR_SHAPE, "moe: dimension mismatch across operands");
@@ -416,11 +673,20 @@ int32_t validate_moe(const hg_tensor_t* x, const hg_tensor_t* w_gate_up,
     if (w_gate_up->stride[2] != 1 || w_down->stride[2] != 1) {
         return failf(HG_ERR_SHAPE, "moe: weights must have contiguous inner dimension");
     }
+    if (fp8_moe || fp4_moe) {
+        if (!x->scale_data || !w_gate_up->scale_data || !w_down->scale_data) {
+            return failf(HG_ERR_INVALID, "moe: FP8/MXFP4 requires scale_data on x, w_gate_up, w_down");
+        }
+        if ((hidden % 128 != 0) || (inter % 128 != 0)) {
+            return failf(HG_ERR_SHAPE, "moe: hidden=%lld and inter=%lld must be multiples of 128 for SM100 1D1D",
+                         static_cast<long long>(hidden), static_cast<long long>(inter));
+        }
+    }
     return HG_OK;
 }
 
 size_t compute_moe_workspace(const hg_tensor_t* x, const hg_tensor_t* w_gate_up,
-                             int64_t* out_m_cap) {
+                             const hg_tensor_t* w_down, int64_t* out_m_cap) {
     const int64_t total_tokens = x->shape[0];
     const int64_t hidden = x->shape[1];
     const int64_t num_experts = w_gate_up->shape[0];
@@ -429,16 +695,47 @@ size_t compute_moe_workspace(const hg_tensor_t* x, const hg_tensor_t* w_gate_up,
     const int64_t m_cap = align_up_i64(total_tokens + num_experts * g_moe_mk_align, g_moe_mk_align);
     if (out_m_cap) *out_m_cap = m_cap;
 
+    const bool is_quant = (x->dtype == HG_FP8_E4M3);
     size_t total = 0;
-    /* x_pad: [m_cap, hidden] BF16 */
+    if (!is_quant) {
+        /* x_pad: [m_cap, hidden] BF16 */
+        total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
+        total += static_cast<size_t>(m_cap) * static_cast<size_t>(hidden) * sizeof(uint16_t);
+        /* gate_up: [m_cap, 2 * inter] BF16 */
+        total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
+        total += static_cast<size_t>(m_cap) * static_cast<size_t>(inter2) * sizeof(uint16_t);
+        /* act: [m_cap, inter] BF16 */
+        total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
+        total += static_cast<size_t>(m_cap) * static_cast<size_t>(inter) * sizeof(uint16_t);
+        /* out_pad: [m_cap, hidden] BF16 */
+        total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
+        total += static_cast<size_t>(m_cap) * static_cast<size_t>(hidden) * sizeof(uint16_t);
+        /* psum_layout: [num_experts] I32 */
+        total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
+        total += static_cast<size_t>(num_experts) * sizeof(int32_t);
+        /* orig_to_padded: [total_tokens] I32 */
+        total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
+        total += static_cast<size_t>(total_tokens) * sizeof(int32_t);
+        return total;
+    }
+
+    const int64_t kw_h = ceil_div_i64(hidden / 32, 4);
+    const int64_t kw_i = ceil_div_i64(inter / 32, 4);
+    /* x_pad_fp8: [m_cap, hidden] FP8 */
     total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
-    total += static_cast<size_t>(m_cap) * static_cast<size_t>(hidden) * sizeof(uint16_t);
+    total += static_cast<size_t>(m_cap) * static_cast<size_t>(hidden);
+    /* sfa_x_tma: [kw_h, m_cap] I32 */
+    total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
+    total += static_cast<size_t>(m_cap) * static_cast<size_t>(kw_h) * sizeof(int32_t);
     /* gate_up: [m_cap, 2 * inter] BF16 */
     total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
     total += static_cast<size_t>(m_cap) * static_cast<size_t>(inter2) * sizeof(uint16_t);
-    /* act: [m_cap, inter] BF16 */
+    /* act_fp8: [m_cap, inter] FP8 */
     total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
-    total += static_cast<size_t>(m_cap) * static_cast<size_t>(inter) * sizeof(uint16_t);
+    total += static_cast<size_t>(m_cap) * static_cast<size_t>(inter);
+    /* sfa_act_tma: [kw_i, m_cap] I32 */
+    total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
+    total += static_cast<size_t>(m_cap) * static_cast<size_t>(kw_i) * sizeof(int32_t);
     /* out_pad: [m_cap, hidden] BF16 */
     total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
     total += static_cast<size_t>(m_cap) * static_cast<size_t>(hidden) * sizeof(uint16_t);
@@ -448,6 +745,16 @@ size_t compute_moe_workspace(const hg_tensor_t* x, const hg_tensor_t* w_gate_up,
     /* orig_to_padded: [total_tokens] I32 */
     total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
     total += static_cast<size_t>(total_tokens) * sizeof(int32_t);
+    if (w_gate_up->scale_layout_tag != HG_LAYOUT_SF_TMA_PACKED) {
+        const int64_t ldm1 = align_up_i64(inter2, 4);
+        total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
+        total += static_cast<size_t>(num_experts) * static_cast<size_t>(kw_h) * static_cast<size_t>(ldm1) * sizeof(int32_t);
+    }
+    if (w_down->scale_layout_tag != HG_LAYOUT_SF_TMA_PACKED) {
+        const int64_t ldm2 = align_up_i64(hidden, 4);
+        total = static_cast<size_t>(align_up_i64(static_cast<int64_t>(total), 256));
+        total += static_cast<size_t>(num_experts) * static_cast<size_t>(kw_i) * static_cast<size_t>(ldm2) * sizeof(int32_t);
+    }
     return total;
 }
 
@@ -733,21 +1040,23 @@ static int32_t b200_weight_repack_query(const hg_tensor_t* src_w, int32_t op_kin
         return failf(HG_ERR_INVALID, "weight_repack_query: null argument");
     }
     *out_dst_template = *src_w;
-    if (op_kind == HG_OP_GEMM_NT && src_w->ndim == 2 && src_w->dtype == HG_FP8_E4M3 &&
+    if (op_kind == HG_OP_GEMM_NT && src_w->ndim == 2 &&
+        (src_w->dtype == HG_FP8_E4M3 || src_w->dtype == HG_MXFP4) &&
         src_w->scale_data != nullptr && src_w->scale_layout_tag != HG_LAYOUT_SF_TMA_PACKED) {
         const int64_t n = src_w->shape[0];
-        const int64_t k = src_w->shape[1];
+        const int64_t k_bytes = src_w->shape[1];
+        const int64_t k = (src_w->dtype == HG_MXFP4) ? (k_bytes * 2) : k_bytes;
         if (k % 32 != 0) {
             return failf(HG_ERR_SHAPE, "weight_repack_query: K=%lld must be divisible by 32", static_cast<long long>(k));
         }
         const int64_t kw = ceil_div_i64(k / 32, 4);
         const int64_t ldm = align_up_i64(n, 4);
-        *out_data_bytes = static_cast<size_t>(n * k);
+        *out_data_bytes = static_cast<size_t>(n * k_bytes);
         *out_scale_bytes = static_cast<size_t>(ldm * kw * 4);
         *out_layout_tag = HG_LAYOUT_ROW_MAJOR;
         *out_scale_layout_tag = HG_LAYOUT_SF_TMA_PACKED;
 
-        out_dst_template->stride[0] = k;
+        out_dst_template->stride[0] = k_bytes;
         out_dst_template->stride[1] = 1;
         out_dst_template->layout_tag = HG_LAYOUT_ROW_MAJOR;
         out_dst_template->scale_ndim = 2;
@@ -764,6 +1073,41 @@ static int32_t b200_weight_repack_query(const hg_tensor_t* src_w, int32_t op_kin
         return HG_OK;
     }
 
+    if (op_kind == HG_OP_MOE_GROUPED_GEMM && src_w->ndim == 3 &&
+        (src_w->dtype == HG_FP8_E4M3 || src_w->dtype == HG_MXFP4) &&
+        src_w->scale_data != nullptr && src_w->scale_layout_tag != HG_LAYOUT_SF_TMA_PACKED) {
+        const int64_t e = src_w->shape[0];
+        const int64_t n = src_w->shape[1];
+        const int64_t k_bytes = src_w->shape[2];
+        const int64_t k = (src_w->dtype == HG_MXFP4) ? (k_bytes * 2) : k_bytes;
+        if (k % 32 != 0) {
+            return failf(HG_ERR_SHAPE, "weight_repack_query: MoE K=%lld must be divisible by 32", static_cast<long long>(k));
+        }
+        const int64_t kw = ceil_div_i64(k / 32, 4);
+        const int64_t ldm = align_up_i64(n, 4);
+        *out_data_bytes = static_cast<size_t>(e) * static_cast<size_t>(n) * static_cast<size_t>(k_bytes);
+        *out_scale_bytes = static_cast<size_t>(e) * static_cast<size_t>(kw) * static_cast<size_t>(ldm) * 4;
+        *out_layout_tag = src_w->layout_tag;
+        *out_scale_layout_tag = HG_LAYOUT_SF_TMA_PACKED;
+
+        out_dst_template->stride[0] = n * k_bytes;
+        out_dst_template->stride[1] = k_bytes;
+        out_dst_template->stride[2] = 1;
+        out_dst_template->layout_tag = src_w->layout_tag;
+        out_dst_template->scale_ndim = 3;
+        out_dst_template->scale_dtype = HG_I32;
+        out_dst_template->scale_layout_tag = HG_LAYOUT_SF_TMA_PACKED;
+        out_dst_template->scale_shape[0] = e;
+        out_dst_template->scale_shape[1] = n;
+        out_dst_template->scale_shape[2] = kw;
+        out_dst_template->scale_shape[3] = 0;
+        out_dst_template->scale_stride[0] = kw * ldm;
+        out_dst_template->scale_stride[1] = 1;
+        out_dst_template->scale_stride[2] = ldm;
+        out_dst_template->scale_stride[3] = 0;
+        return HG_OK;
+    }
+
     *out_data_bytes = 0;
     *out_scale_bytes = 0;
     *out_layout_tag = src_w->layout_tag;
@@ -775,10 +1119,12 @@ static int32_t b200_weight_repack(const hg_tensor_t* src_w, hg_tensor_t* dst_w, 
     if (!src_w || !dst_w) {
         return failf(HG_ERR_INVALID, "weight_repack: null argument");
     }
-    if (op_kind == HG_OP_GEMM_NT && src_w->ndim == 2 && src_w->dtype == HG_FP8_E4M3 &&
+    if (op_kind == HG_OP_GEMM_NT && src_w->ndim == 2 &&
+        (src_w->dtype == HG_FP8_E4M3 || src_w->dtype == HG_MXFP4) &&
         src_w->scale_data != nullptr && src_w->scale_layout_tag != HG_LAYOUT_SF_TMA_PACKED) {
         const int64_t n = src_w->shape[0];
-        const int64_t k = src_w->shape[1];
+        const int64_t k_bytes = src_w->shape[1];
+        const int64_t k = (src_w->dtype == HG_MXFP4) ? (k_bytes * 2) : k_bytes;
         const int64_t kb = k / 32;
         const int64_t ldm = dst_w->scale_stride[1];
         if (!dst_w->data || !dst_w->scale_data) {
@@ -786,7 +1132,7 @@ static int32_t b200_weight_repack(const hg_tensor_t* src_w, hg_tensor_t* dst_w, 
         }
         if (dst_w->data != src_w->data) {
             cudaError_t err = cudaMemcpyAsync(
-                dst_w->data, src_w->data, static_cast<size_t>(n * k),
+                dst_w->data, src_w->data, static_cast<size_t>(n * k_bytes),
                 cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream));
             if (err != cudaSuccess) {
                 return failf(HG_ERR_BACKEND, "weight_repack memcpy failed: %s", cudaGetErrorString(err));
@@ -796,6 +1142,33 @@ static int32_t b200_weight_repack(const hg_tensor_t* src_w, hg_tensor_t* dst_w, 
         return launch_pack_sf_to_tma_i32(
             src_w->scale_data, src_w->scale_dtype, n, kb, gran_mn,
             src_w->scale_stride[0], src_w->scale_stride[1],
+            static_cast<int32_t*>(dst_w->scale_data), ldm, stream);
+    }
+    if (op_kind == HG_OP_MOE_GROUPED_GEMM && src_w->ndim == 3 &&
+        (src_w->dtype == HG_FP8_E4M3 || src_w->dtype == HG_MXFP4) &&
+        src_w->scale_data != nullptr && src_w->scale_layout_tag != HG_LAYOUT_SF_TMA_PACKED) {
+        const int64_t e = src_w->shape[0];
+        const int64_t n = src_w->shape[1];
+        const int64_t k_bytes = src_w->shape[2];
+        const int64_t k = (src_w->dtype == HG_MXFP4) ? (k_bytes * 2) : k_bytes;
+        const int64_t kb = k / 32;
+        const int64_t ldm = dst_w->scale_stride[2];
+        if (!dst_w->data || !dst_w->scale_data) {
+            return failf(HG_ERR_INVALID, "weight_repack: dst MoE data/scale_data is null");
+        }
+        if (dst_w->data != src_w->data) {
+            cudaError_t err = cudaMemcpyAsync(
+                dst_w->data, src_w->data,
+                static_cast<size_t>(e) * static_cast<size_t>(n) * static_cast<size_t>(k_bytes),
+                cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream));
+            if (err != cudaSuccess) {
+                return failf(HG_ERR_BACKEND, "weight_repack MoE memcpy failed: %s", cudaGetErrorString(err));
+            }
+        }
+        const int64_t gran_n = (src_w->scale_shape[1] == n) ? 1 : 32;
+        return launch_pack_sf_3d_to_tma_i32(
+            src_w->scale_data, src_w->scale_dtype, e, n, kb, gran_n,
+            src_w->scale_stride[0], src_w->scale_stride[1], src_w->scale_stride[2],
             static_cast<int32_t*>(dst_w->scale_data), ldm, stream);
     }
     return HG_OK;
@@ -879,11 +1252,14 @@ static int32_t b200_gemm_nt(const hg_tensor_t* a, const hg_tensor_t* b, hg_tenso
         }
 
         auto opts_fp8 = torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(cdev);
+        auto opts_b = torch::TensorOptions()
+            .dtype(b->dtype == HG_MXFP4 ? deep_gemm::kPackedFP4 : torch::kFloat8_e4m3fn)
+            .device(cdev);
         auto opts_sf = torch::TensorOptions().dtype(torch::kInt).device(cdev);
         auto opts_d = torch::TensorOptions().dtype(d->dtype == HG_F32 ? torch::kFloat : torch::kBFloat16).device(cdev);
 
         torch::Tensor ta = torch::from_blob(a->data, {m, k}, {a->stride[0], a->stride[1]}, opts_fp8);
-        torch::Tensor tb = torch::from_blob(b->data, {n, k}, {b->stride[0], b->stride[1]}, opts_fp8);
+        torch::Tensor tb = torch::from_blob(b->data, {n, b->shape[1]}, {b->stride[0], b->stride[1]}, opts_b);
         torch::Tensor td = torch::from_blob(d->data, {m, n}, {d->stride[0], d->stride[1]}, opts_d);
         torch::Tensor sfa = torch::from_blob(sfa_ptr, {m, kw}, {1, ldm_a}, opts_sf);
         torch::Tensor sfb = torch::from_blob(sfb_ptr, {n, kw}, {1, ldm_b}, opts_sf);
@@ -908,7 +1284,7 @@ static int32_t b200_moe_grouped_gemm_workspace(const hg_tensor_t* x, const hg_te
     if (!out_bytes) return failf(HG_ERR_INVALID, "moe_grouped_gemm_workspace: out_bytes is null");
     int32_t rc = validate_moe(x, w_gate_up, w_down, expert_offsets, out);
     if (rc != HG_OK) return rc;
-    *out_bytes = compute_moe_workspace(x, w_gate_up, nullptr);
+    *out_bytes = compute_moe_workspace(x, w_gate_up, w_down, nullptr);
     return HG_OK;
 }
 
@@ -920,7 +1296,7 @@ static int32_t b200_moe_grouped_gemm(const hg_tensor_t* x, const hg_tensor_t* w_
     if (rc != HG_OK) return rc;
 
     int64_t m_cap = 0;
-    const size_t needed = compute_moe_workspace(x, w_gate_up, &m_cap);
+    const size_t needed = compute_moe_workspace(x, w_gate_up, w_down, &m_cap);
     if (workspace_bytes < needed || workspace == nullptr) {
         return failf(HG_ERR_WORKSPACE, "moe_grouped_gemm: insufficient workspace (%zu < %zu)",
                      workspace_bytes, needed);
@@ -935,21 +1311,105 @@ static int32_t b200_moe_grouped_gemm(const hg_tensor_t* x, const hg_tensor_t* w_
     const int64_t num_experts = w_gate_up->shape[0];
     const int64_t inter2 = w_gate_up->shape[1];
     const int64_t inter = inter2 / 2;
+    const bool is_quant = (x->dtype == HG_FP8_E4M3);
+    const bool is_fp4 = (w_gate_up->dtype == HG_MXFP4);
+    const bool interleaved = (w_gate_up->layout_tag == HG_LAYOUT_MOE_INTERLEAVED);
+    const int expected_m = std::max<int>(1, static_cast<int>(ceil_div_i64(total_tokens, num_experts)));
 
     auto* base = static_cast<uint8_t*>(workspace);
     size_t off = 0;
 
+    if (!is_quant) {
+        off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
+        void* x_pad_bf16 = base + off;
+        off += static_cast<size_t>(m_cap) * static_cast<size_t>(hidden) * sizeof(uint16_t);
+
+        off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
+        void* gate_up_bf16 = base + off;
+        off += static_cast<size_t>(m_cap) * static_cast<size_t>(inter2) * sizeof(uint16_t);
+
+        off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
+        void* act_bf16 = base + off;
+        off += static_cast<size_t>(m_cap) * static_cast<size_t>(inter) * sizeof(uint16_t);
+
+        off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
+        void* out_pad_bf16 = base + off;
+        off += static_cast<size_t>(m_cap) * static_cast<size_t>(hidden) * sizeof(uint16_t);
+
+        off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
+        auto* psum_layout = reinterpret_cast<int32_t*>(base + off);
+        off += static_cast<size_t>(num_experts) * sizeof(int32_t);
+
+        off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
+        auto* orig_to_padded = reinterpret_cast<int32_t*>(base + off);
+
+        rc = launch_moe_psum_scatter_cuda(x, expert_offsets, num_experts, g_moe_mk_align,
+                                          x_pad_bf16, psum_layout, orig_to_padded, stream);
+        if (rc != HG_OK) return rc;
+
+        const int dev = c10::cuda::current_device();
+        c10::cuda::CUDAStreamGuard guard(
+            at::cuda::getStreamFromExternal(static_cast<cudaStream_t>(stream), dev));
+        const torch::Device cdev(torch::kCUDA, static_cast<int16_t>(dev));
+
+        try {
+            auto opts_bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(cdev);
+
+            torch::Tensor t_x_pad = torch::from_blob(x_pad_bf16, {m_cap, hidden}, {hidden, 1}, opts_bf16);
+            torch::Tensor t_w1 = torch::from_blob(
+                w_gate_up->data, {num_experts, inter2, hidden},
+                {w_gate_up->stride[0], w_gate_up->stride[1], w_gate_up->stride[2]}, opts_bf16);
+            torch::Tensor t_gu = torch::from_blob(gate_up_bf16, {m_cap, inter2}, {inter2, 1}, opts_bf16);
+
+            launch_m_grouped_bf16_psum_cached(
+                t_x_pad, t_w1, t_gu, psum_layout,
+                static_cast<int>(num_experts), static_cast<int>(m_cap),
+                static_cast<int>(inter2), static_cast<int>(hidden), expected_m);
+
+            rc = launch_moe_swiglu_active_cuda(gate_up_bf16, orig_to_padded, total_tokens, inter,
+                                               interleaved, swiglu_limit, act_bf16, stream);
+            if (rc != HG_OK) return rc;
+
+            torch::Tensor t_act = torch::from_blob(act_bf16, {m_cap, inter}, {inter, 1}, opts_bf16);
+            torch::Tensor t_w2 = torch::from_blob(
+                w_down->data, {num_experts, hidden, inter},
+                {w_down->stride[0], w_down->stride[1], w_down->stride[2]}, opts_bf16);
+            torch::Tensor t_out_pad = torch::from_blob(out_pad_bf16, {m_cap, hidden}, {hidden, 1}, opts_bf16);
+
+            launch_m_grouped_bf16_psum_cached(
+                t_act, t_w2, t_out_pad, psum_layout,
+                static_cast<int>(num_experts), static_cast<int>(m_cap),
+                static_cast<int>(hidden), static_cast<int>(inter), expected_m);
+        } catch (const std::exception& e) {
+            return failf(HG_ERR_BACKEND, "moe_grouped_gemm DeepGEMM SM100 BF16 error: %s", e.what());
+        }
+
+        return launch_moe_unpad_active_cuda(out_pad_bf16, orig_to_padded, total_tokens, hidden, out, stream);
+    }
+
+    /* Quantized SM100 1D1D grouped MoE path: FP8xFP8 and FP8xMXFP4. */
+    const int64_t kw_h = ceil_div_i64(hidden / 32, 4);
+    const int64_t kw_i = ceil_div_i64(inter / 32, 4);
+
     off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
-    void* x_pad_bf16 = base + off;
-    off += static_cast<size_t>(m_cap) * static_cast<size_t>(hidden) * sizeof(uint16_t);
+    void* x_pad_fp8 = base + off;
+    off += static_cast<size_t>(m_cap) * static_cast<size_t>(hidden);
+
+    off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
+    auto* sfa_x_tma = reinterpret_cast<int32_t*>(base + off);
+    off += static_cast<size_t>(m_cap) * static_cast<size_t>(kw_h) * sizeof(int32_t);
 
     off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
     void* gate_up_bf16 = base + off;
     off += static_cast<size_t>(m_cap) * static_cast<size_t>(inter2) * sizeof(uint16_t);
 
     off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
-    void* act_bf16 = base + off;
-    off += static_cast<size_t>(m_cap) * static_cast<size_t>(inter) * sizeof(uint16_t);
+    void* act_fp8 = base + off;
+    off += static_cast<size_t>(m_cap) * static_cast<size_t>(inter);
+
+    off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
+    auto* sfa_act_tma = reinterpret_cast<int32_t*>(base + off);
+    off += static_cast<size_t>(m_cap) * static_cast<size_t>(kw_i) * sizeof(int32_t);
 
     off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
     void* out_pad_bf16 = base + off;
@@ -961,52 +1421,90 @@ static int32_t b200_moe_grouped_gemm(const hg_tensor_t* x, const hg_tensor_t* w_
 
     off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
     auto* orig_to_padded = reinterpret_cast<int32_t*>(base + off);
+    off += static_cast<size_t>(total_tokens) * sizeof(int32_t);
 
-    /* 1. Scatter active tokens into mk_align-aligned expert blocks and emit psum_layout (zero D2H sync). */
-    rc = launch_moe_psum_scatter_cuda(x, expert_offsets, num_experts, g_moe_mk_align,
-                                      x_pad_bf16, psum_layout, orig_to_padded, stream);
+    void* sfb_w1_ptr = w_gate_up->scale_data;
+    int64_t ldm_w1 = w_gate_up->scale_stride[2];
+    if (w_gate_up->scale_layout_tag != HG_LAYOUT_SF_TMA_PACKED) {
+        ldm_w1 = align_up_i64(inter2, 4);
+        off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
+        sfb_w1_ptr = base + off;
+        off += static_cast<size_t>(num_experts) * static_cast<size_t>(kw_h) * static_cast<size_t>(ldm_w1) * sizeof(int32_t);
+        const int64_t gran_w1 = (w_gate_up->scale_shape[1] == inter2) ? 1 : 32;
+        rc = launch_pack_sf_3d_to_tma_i32(
+            w_gate_up->scale_data, w_gate_up->scale_dtype, num_experts, inter2, hidden / 32, gran_w1,
+            w_gate_up->scale_stride[0], w_gate_up->scale_stride[1], w_gate_up->scale_stride[2],
+            static_cast<int32_t*>(sfb_w1_ptr), ldm_w1, stream);
+        if (rc != HG_OK) return rc;
+    }
+
+    void* sfb_w2_ptr = w_down->scale_data;
+    int64_t ldm_w2 = w_down->scale_stride[2];
+    if (w_down->scale_layout_tag != HG_LAYOUT_SF_TMA_PACKED) {
+        ldm_w2 = align_up_i64(hidden, 4);
+        off = static_cast<size_t>(align_up_i64(static_cast<int64_t>(off), 256));
+        sfb_w2_ptr = base + off;
+        const int64_t gran_w2 = (w_down->scale_shape[1] == hidden) ? 1 : 32;
+        rc = launch_pack_sf_3d_to_tma_i32(
+            w_down->scale_data, w_down->scale_dtype, num_experts, hidden, inter / 32, gran_w2,
+            w_down->scale_stride[0], w_down->scale_stride[1], w_down->scale_stride[2],
+            static_cast<int32_t*>(sfb_w2_ptr), ldm_w2, stream);
+        if (rc != HG_OK) return rc;
+    }
+
+    /* 1. Scatter active FP8 tokens + pack x UE8M0 scales into TMA I32 + build psum_layout. */
+    rc = launch_moe_psum_scatter_fp8_cuda(x, expert_offsets, num_experts, g_moe_mk_align, m_cap,
+                                          x_pad_fp8, sfa_x_tma, psum_layout, orig_to_padded, stream);
     if (rc != HG_OK) return rc;
 
-    const int expected_m = std::max<int>(1, static_cast<int>(ceil_div_i64(total_tokens, num_experts)));
     const int dev = c10::cuda::current_device();
     c10::cuda::CUDAStreamGuard guard(
         at::cuda::getStreamFromExternal(static_cast<cudaStream_t>(stream), dev));
     const torch::Device cdev(torch::kCUDA, static_cast<int16_t>(dev));
 
     try {
+        auto opts_fp8 = torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(cdev);
+        auto opts_w = torch::TensorOptions()
+            .dtype(is_fp4 ? deep_gemm::kPackedFP4 : torch::kFloat8_e4m3fn)
+            .device(cdev);
+        auto opts_sf = torch::TensorOptions().dtype(torch::kInt).device(cdev);
         auto opts_bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(cdev);
 
-        torch::Tensor t_x_pad = torch::from_blob(x_pad_bf16, {m_cap, hidden}, {hidden, 1}, opts_bf16);
+        /* 2. Gate/Up grouped 1D1D GEMM (FP8xFP8 or FP8xMXFP4) -> BF16. */
+        torch::Tensor t_x_pad = torch::from_blob(x_pad_fp8, {m_cap, hidden}, {hidden, 1}, opts_fp8);
+        torch::Tensor t_sfa_x = torch::from_blob(sfa_x_tma, {m_cap, kw_h}, {1, m_cap}, opts_sf);
         torch::Tensor t_w1 = torch::from_blob(
-            w_gate_up->data, {num_experts, inter2, hidden},
-            {w_gate_up->stride[0], w_gate_up->stride[1], w_gate_up->stride[2]}, opts_bf16);
+            w_gate_up->data, {num_experts, inter2, w_gate_up->shape[2]},
+            {w_gate_up->stride[0], w_gate_up->stride[1], w_gate_up->stride[2]}, opts_w);
+        torch::Tensor t_sfb1 = torch::from_blob(sfb_w1_ptr, {num_experts, inter2, kw_h}, {kw_h * ldm_w1, 1, ldm_w1}, opts_sf);
         torch::Tensor t_gu = torch::from_blob(gate_up_bf16, {m_cap, inter2}, {inter2, 1}, opts_bf16);
 
-        /* 2. Gate/Up grouped GEMM via cached DeepGEMM SM100 psum-layout kernel. */
-        launch_m_grouped_bf16_psum_cached(
-            t_x_pad, t_w1, t_gu, psum_layout,
+        launch_m_grouped_fp8_fp4_psum_cached(
+            t_x_pad, t_sfa_x, t_w1, t_sfb1, t_gu, psum_layout,
             static_cast<int>(num_experts), static_cast<int>(m_cap),
             static_cast<int>(inter2), static_cast<int>(hidden), expected_m);
 
-        /* 3. Active-token vectorized SwiGLU activation. */
-        const bool interleaved = (w_gate_up->layout_tag == HG_LAYOUT_MOE_INTERLEAVED);
-        rc = launch_moe_swiglu_active_cuda(gate_up_bf16, orig_to_padded, total_tokens, inter,
-                                           interleaved, swiglu_limit, act_bf16, stream);
+        /* 3. Fused active-token SwiGLU + dynamic group-32 UE8M0 FP8 quantization + TMA scale pack. */
+        rc = launch_moe_swiglu_quant_fp8_active_cuda(
+            gate_up_bf16, orig_to_padded, total_tokens, m_cap, inter,
+            interleaved, swiglu_limit, act_fp8, sfa_act_tma, stream);
         if (rc != HG_OK) return rc;
 
-        /* 4. Down grouped GEMM via cached DeepGEMM SM100 psum-layout kernel. */
-        torch::Tensor t_act = torch::from_blob(act_bf16, {m_cap, inter}, {inter, 1}, opts_bf16);
+        /* 4. Down grouped 1D1D GEMM (FP8xFP8 or FP8xMXFP4) -> BF16. */
+        torch::Tensor t_act = torch::from_blob(act_fp8, {m_cap, inter}, {inter, 1}, opts_fp8);
+        torch::Tensor t_sfa_act = torch::from_blob(sfa_act_tma, {m_cap, kw_i}, {1, m_cap}, opts_sf);
         torch::Tensor t_w2 = torch::from_blob(
-            w_down->data, {num_experts, hidden, inter},
-            {w_down->stride[0], w_down->stride[1], w_down->stride[2]}, opts_bf16);
+            w_down->data, {num_experts, hidden, w_down->shape[2]},
+            {w_down->stride[0], w_down->stride[1], w_down->stride[2]}, opts_w);
+        torch::Tensor t_sfb2 = torch::from_blob(sfb_w2_ptr, {num_experts, hidden, kw_i}, {kw_i * ldm_w2, 1, ldm_w2}, opts_sf);
         torch::Tensor t_out_pad = torch::from_blob(out_pad_bf16, {m_cap, hidden}, {hidden, 1}, opts_bf16);
 
-        launch_m_grouped_bf16_psum_cached(
-            t_act, t_w2, t_out_pad, psum_layout,
+        launch_m_grouped_fp8_fp4_psum_cached(
+            t_act, t_sfa_act, t_w2, t_sfb2, t_out_pad, psum_layout,
             static_cast<int>(num_experts), static_cast<int>(m_cap),
             static_cast<int>(hidden), static_cast<int>(inter), expected_m);
     } catch (const std::exception& e) {
-        return failf(HG_ERR_BACKEND, "moe_grouped_gemm DeepGEMM SM100 error: %s", e.what());
+        return failf(HG_ERR_BACKEND, "moe_grouped_gemm DeepGEMM SM100 FP8/MXFP4 error: %s", e.what());
     }
 
     /* 5. Gather active padded rows back into [total_tokens, hidden]. */

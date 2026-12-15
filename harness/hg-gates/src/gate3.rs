@@ -9,7 +9,8 @@ use std::time::Instant;
 
 use crate::math::{f32_slice_to_bytes, i32_slice_to_bytes, u16_slice_to_bytes, Rng};
 use crate::ops_data::{
-    make_moe_fixture, maybe_repack_weight, vec_to_bf16_bytes, GemmNtFixture, OpId, RmsNormFixture,
+    make_moe_fixture, maybe_repack_weight, vec_to_bf16_bytes, GemmNtFixture, MoeQuantFixture, OpId,
+    RmsNormFixture,
 };
 use crate::spec::{
     OpA2Shape, OpA3Shape, OpA4Shape, OpB2Shape, OpB3Shape, OpB4Shape, OpB5Shape, SpecConfig,
@@ -216,61 +217,162 @@ fn time_gemm_shape(
 fn time_moe_shape(
     backend: &LoadedBackend,
     shape: &OpA2Shape,
+    dtype_name: &str,
     warmups: usize,
     iters: usize,
 ) -> Result<(f64, f64)> {
-    let (x_u16, w1_u16, w2_u16, offs_i32) = make_moe_fixture(
+    let stream = backend.stream_create()?;
+    let ws_fn = backend.vt().moe_grouped_gemm_workspace.unwrap();
+    let run_fn = backend.vt().moe_grouped_gemm.unwrap();
+
+    if dtype_name == "bf16" {
+        let (x_u16, w1_u16, w2_u16, offs_i32) = make_moe_fixture(
+            shape.num_experts,
+            shape.total_tokens,
+            shape.hidden,
+            shape.intermediate,
+            901 + (shape.total_tokens as u64),
+        );
+        let xb = u16_slice_to_bytes(&x_u16);
+        let w1b = u16_slice_to_bytes(&w1_u16);
+        let w2b = u16_slice_to_bytes(&w2_u16);
+        let offb = i32_slice_to_bytes(&offs_i32);
+        let x_buf = backend.malloc(xb.len())?;
+        let w1_buf = backend.malloc(w1b.len())?;
+        let w2_buf = backend.malloc(w2b.len())?;
+        let off_buf = backend.malloc(offb.len())?;
+        let out_buf = backend.malloc(xb.len())?;
+        backend.memcpy_h2d_sync(&x_buf, &xb, &stream)?;
+        backend.memcpy_h2d_sync(&w1_buf, &w1b, &stream)?;
+        backend.memcpy_h2d_sync(&w2_buf, &w2b, &stream)?;
+        backend.memcpy_h2d_sync(&off_buf, &offb, &stream)?;
+
+        let tx = HgTensor::row_major_2d(x_buf.ptr, shape.total_tokens, shape.hidden, HG_BF16);
+        let tw1 = HgTensor::row_major_3d(
+            w1_buf.ptr,
+            shape.num_experts,
+            2 * shape.intermediate,
+            shape.hidden,
+            HG_BF16,
+        );
+        let tw2 = HgTensor::row_major_3d(
+            w2_buf.ptr,
+            shape.num_experts,
+            shape.hidden,
+            shape.intermediate,
+            HG_BF16,
+        );
+        let toff = HgTensor::row_major_1d(off_buf.ptr, shape.num_experts + 1, HG_I32);
+        let mut tout = HgTensor::row_major_2d(out_buf.ptr, shape.total_tokens, shape.hidden, HG_BF16);
+
+        let mut ws_bytes = 0usize;
+        backend.check(
+            unsafe { ws_fn(&tx, &tw1, &tw2, &toff, &tout, &mut ws_bytes) },
+            "moe_grouped_gemm_workspace",
+        )?;
+        let ws = backend.malloc(ws_bytes)?;
+
+        return measure_graph_or_eager(backend, &stream, warmups, iters, || {
+            backend.check(
+                unsafe { run_fn(&tx, &tw1, &tw2, &toff, &mut tout, 10.0, ws.ptr, ws.bytes, stream.ptr) },
+                "moe_grouped_gemm",
+            )
+        });
+    }
+
+    let is_mxfp4 = dtype_name == "mxfp4";
+    let fix = MoeQuantFixture::generate(
         shape.num_experts,
         shape.total_tokens,
         shape.hidden,
         shape.intermediate,
-        901 + (shape.total_tokens as u64),
+        is_mxfp4,
+        if is_mxfp4 { 931 } else { 917 } + (shape.total_tokens as u64),
     );
-    let xb = u16_slice_to_bytes(&x_u16);
-    let w1b = u16_slice_to_bytes(&w1_u16);
-    let w2b = u16_slice_to_bytes(&w2_u16);
-    let offb = i32_slice_to_bytes(&offs_i32);
-    let stream = backend.stream_create()?;
-    let x_buf = backend.malloc(xb.len())?;
-    let w1_buf = backend.malloc(w1b.len())?;
-    let w2_buf = backend.malloc(w2b.len())?;
-    let off_buf = backend.malloc(offb.len())?;
-    let out_buf = backend.malloc(xb.len())?;
-    backend.memcpy_h2d_sync(&x_buf, &xb, &stream)?;
-    backend.memcpy_h2d_sync(&w1_buf, &w1b, &stream)?;
-    backend.memcpy_h2d_sync(&w2_buf, &w2b, &stream)?;
-    backend.memcpy_h2d_sync(&off_buf, &offb, &stream)?;
+    let ob = i32_slice_to_bytes(&fix.offsets);
+    let x_buf = backend.malloc(fix.x_bytes.len())?;
+    let sfx_buf = backend.malloc(fix.sfx_bytes.len())?;
+    let w1_buf = backend.malloc(fix.w1_bytes.len())?;
+    let sfw1_buf = backend.malloc(fix.sfw1_bytes.len())?;
+    let w2_buf = backend.malloc(fix.w2_bytes.len())?;
+    let sfw2_buf = backend.malloc(fix.sfw2_bytes.len())?;
+    let off_buf = backend.malloc(ob.len())?;
+    let out_buf = backend.malloc((shape.total_tokens * shape.hidden * 2) as usize)?;
+    backend.memcpy_h2d_sync(&x_buf, &fix.x_bytes, &stream)?;
+    backend.memcpy_h2d_sync(&sfx_buf, &fix.sfx_bytes, &stream)?;
+    backend.memcpy_h2d_sync(&w1_buf, &fix.w1_bytes, &stream)?;
+    backend.memcpy_h2d_sync(&sfw1_buf, &fix.sfw1_bytes, &stream)?;
+    backend.memcpy_h2d_sync(&w2_buf, &fix.w2_bytes, &stream)?;
+    backend.memcpy_h2d_sync(&sfw2_buf, &fix.sfw2_bytes, &stream)?;
+    backend.memcpy_h2d_sync(&off_buf, &ob, &stream)?;
 
-    let tx = HgTensor::row_major_2d(x_buf.ptr, shape.total_tokens, shape.hidden, HG_BF16);
-    let tw1 = HgTensor::row_major_3d(
+    let kb_h = shape.hidden / 32;
+    let kb_i = shape.intermediate / 32;
+    let w_dtype = if is_mxfp4 { HG_MXFP4 } else { HG_FP8_E4M3 };
+    let w1_cols = if is_mxfp4 { shape.hidden / 2 } else { shape.hidden };
+    let w2_cols = if is_mxfp4 { shape.intermediate / 2 } else { shape.intermediate };
+
+    let mut tx = HgTensor::row_major_2d(x_buf.ptr, shape.total_tokens, shape.hidden, HG_FP8_E4M3);
+    tx.scale_data = sfx_buf.ptr;
+    tx.scale_ndim = 2;
+    tx.scale_dtype = HG_UE8M0;
+    tx.scale_shape[0] = shape.total_tokens;
+    tx.scale_shape[1] = kb_h;
+    tx.scale_stride[0] = kb_h;
+    tx.scale_stride[1] = 1;
+
+    let mut tw1 = HgTensor::row_major_3d(
         w1_buf.ptr,
         shape.num_experts,
         2 * shape.intermediate,
-        shape.hidden,
-        HG_BF16,
+        w1_cols,
+        w_dtype,
     );
-    let tw2 = HgTensor::row_major_3d(
+    tw1.scale_data = sfw1_buf.ptr;
+    tw1.scale_ndim = 3;
+    tw1.scale_dtype = HG_UE8M0;
+    tw1.scale_shape[0] = shape.num_experts;
+    tw1.scale_shape[1] = 2 * shape.intermediate;
+    tw1.scale_shape[2] = kb_h;
+    tw1.scale_stride[0] = 2 * shape.intermediate * kb_h;
+    tw1.scale_stride[1] = kb_h;
+    tw1.scale_stride[2] = 1;
+
+    let mut tw2 = HgTensor::row_major_3d(
         w2_buf.ptr,
         shape.num_experts,
         shape.hidden,
-        shape.intermediate,
-        HG_BF16,
+        w2_cols,
+        w_dtype,
     );
+    tw2.scale_data = sfw2_buf.ptr;
+    tw2.scale_ndim = 3;
+    tw2.scale_dtype = HG_UE8M0;
+    tw2.scale_shape[0] = shape.num_experts;
+    tw2.scale_shape[1] = shape.hidden;
+    tw2.scale_shape[2] = kb_i;
+    tw2.scale_stride[0] = shape.hidden * kb_i;
+    tw2.scale_stride[1] = kb_i;
+    tw2.scale_stride[2] = 1;
+
+    let repacked1 = maybe_repack_weight(backend, &tw1, HG_OP_MOE_GROUPED_GEMM, &stream)?;
+    let repacked2 = maybe_repack_weight(backend, &tw2, HG_OP_MOE_GROUPED_GEMM, &stream)?;
+    let w1_arg = repacked1.as_ref().map_or(&tw1, |r| &r.tensor);
+    let w2_arg = repacked2.as_ref().map_or(&tw2, |r| &r.tensor);
+
     let toff = HgTensor::row_major_1d(off_buf.ptr, shape.num_experts + 1, HG_I32);
     let mut tout = HgTensor::row_major_2d(out_buf.ptr, shape.total_tokens, shape.hidden, HG_BF16);
 
-    let ws_fn = backend.vt().moe_grouped_gemm_workspace.unwrap();
-    let run_fn = backend.vt().moe_grouped_gemm.unwrap();
     let mut ws_bytes = 0usize;
     backend.check(
-        unsafe { ws_fn(&tx, &tw1, &tw2, &toff, &tout, &mut ws_bytes) },
+        unsafe { ws_fn(&tx, w1_arg, w2_arg, &toff, &tout, &mut ws_bytes) },
         "moe_grouped_gemm_workspace",
     )?;
     let ws = backend.malloc(ws_bytes)?;
 
     measure_graph_or_eager(backend, &stream, warmups, iters, || {
         backend.check(
-            unsafe { run_fn(&tx, &tw1, &tw2, &toff, &mut tout, 0.0, ws.ptr, ws.bytes, stream.ptr) },
+            unsafe { run_fn(&tx, w1_arg, w2_arg, &toff, &mut tout, 10.0, ws.ptr, ws.bytes, stream.ptr) },
             "moe_grouped_gemm",
         )
     })
@@ -905,25 +1007,44 @@ pub fn run_gate3(
 
     if !is_cpu && ops.contains(&OpId::OpA2) && backend.vt().moe_grouped_gemm.is_some() {
         for shape in &spec.op_a2 {
-            let (med_us, host_gap) = time_moe_shape(backend, shape, warmups, iters)?;
-            let flops = 6.0
-                * (shape.total_tokens as f64)
-                * (shape.hidden as f64)
-                * (shape.intermediate as f64);
-            let active_experts = (shape.num_experts as f64).min(shape.total_tokens as f64);
-            let bytes = (shape.total_tokens * shape.hidden * 4) as f64
-                + active_experts * (3 * shape.intermediate * shape.hidden * 2) as f64;
-            entries.push(make_entry(
-                "OP-A2",
-                shape.name.clone(),
-                &shape.regime,
-                med_us,
-                host_gap,
-                bytes,
-                flops,
-                beta_peak_gbs,
-                f_peak_bf16,
-            ));
+            for dtype_name in &shape.dtypes {
+                let d_lower = dtype_name.to_ascii_lowercase();
+                if d_lower == "fp8"
+                    && (backend.caps.supported_quants & HG_QUANT_FP8_UE8M0_32X32) == 0
+                {
+                    continue;
+                }
+                if d_lower == "mxfp4"
+                    && (backend.caps.supported_quants & HG_QUANT_MXFP4_FP8) == 0
+                {
+                    continue;
+                }
+                let (med_us, host_gap) = time_moe_shape(backend, shape, &d_lower, warmups, iters)?;
+                let flops = 6.0
+                    * (shape.total_tokens as f64)
+                    * (shape.hidden as f64)
+                    * (shape.intermediate as f64);
+                let active_experts = (shape.num_experts as f64).min(shape.total_tokens as f64);
+                let (w_bytes_per_elem, io_bytes_per_tok, f_denom) = match d_lower.as_str() {
+                    "fp8" => (1.0 + 1.0 / 32.0, 3.0 + 1.0 / 32.0, f_peak_fp8),
+                    "mxfp4" => (0.5 + 1.0 / 32.0, 3.0 + 1.0 / 32.0, f_peak_fp8),
+                    _ => (2.0, 4.0, f_peak_bf16),
+                };
+                let bytes = (shape.total_tokens as f64) * (shape.hidden as f64) * io_bytes_per_tok
+                    + active_experts
+                        * (3.0 * (shape.intermediate as f64) * (shape.hidden as f64) * w_bytes_per_elem);
+                entries.push(make_entry(
+                    "OP-A2",
+                    format!("{}_{}", shape.name, d_lower),
+                    &shape.regime,
+                    med_us,
+                    host_gap,
+                    bytes,
+                    flops,
+                    beta_peak_gbs,
+                    f_denom,
+                ));
+            }
         }
     }
 

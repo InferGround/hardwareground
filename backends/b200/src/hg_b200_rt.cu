@@ -72,7 +72,7 @@ int32_t b200_query_caps(hg_caps_t* out) {
         }
     }
 
-    out->supported_quants = HG_QUANT_BF16 | HG_QUANT_FP8_UE8M0_32X32;
+    out->supported_quants = HG_QUANT_BF16 | HG_QUANT_FP8_UE8M0_32X32 | HG_QUANT_MXFP4_FP8;
     out->preferred_quant = HG_QUANT_FP8_UE8M0_32X32;
     out->supports_graph = 1;
     out->supports_p2p = (can_p2p != 0 || count == 1) ? 1 : 0;

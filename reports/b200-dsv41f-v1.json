@@ -8,7 +8,7 @@
     "is_reference_cpu": false,
     "supports_graph": true,
     "supports_p2p": true,
-    "broker_job_id": "20261214-232222-5769"
+    "broker_job_id": "20261215-072855-6042"
   },
   "gate1": [
     {
@@ -29,7 +29,7 @@
       "rel_l2": null,
       "negatives_ok": true,
       "deterministic_ok": true,
-      "detail": "elapsed=0.0049 ms"
+      "detail": "elapsed=0.0066 ms"
     },
     {
       "op": "RT-03",
@@ -49,7 +49,7 @@
       "rel_l2": null,
       "negatives_ok": true,
       "deterministic_ok": true,
-      "detail": "beta_peak=6829.26 GB/s (512 MiB)"
+      "detail": "beta_peak=6587.91 GB/s (512 MiB)"
     },
     {
       "op": "RT-05",
@@ -59,7 +59,7 @@
       "rel_l2": null,
       "negatives_ok": true,
       "deterministic_ok": true,
-      "detail": "uni=365.78 GB/s bi=413.91 GB/s lat4k=3.50 us"
+      "detail": "uni=389.71 GB/s bi=422.36 GB/s lat4k=4.08 us"
     },
     {
       "op": "OP-A1",
@@ -143,7 +143,7 @@
     },
     {
       "op": "OP-A2",
-      "case_name": "moe_decode_t6_parity",
+      "case_name": "moe_decode_t6_parity_bf16",
       "status": "PASS",
       "cosine": 0.9999948494188468,
       "rel_l2": 0.003232374688085464,
@@ -152,11 +152,31 @@
       "detail": "E=48 T=6 H=5120 I=2304"
     },
     {
+      "op": "OP-A2",
+      "case_name": "moe_decode_t6_parity_fp8",
+      "status": "PASS",
+      "cosine": 0.9996495948167805,
+      "rel_l2": 0.026470809062120737,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "E=48 T=6 H=5120 I=2304 dtype=fp8"
+    },
+    {
+      "op": "OP-A2",
+      "case_name": "moe_decode_t6_parity_mxfp4",
+      "status": "PASS",
+      "cosine": 0.9996246715067528,
+      "rel_l2": 0.02741125155512516,
+      "negatives_ok": true,
+      "deterministic_ok": true,
+      "detail": "E=48 T=6 H=5120 I=2304 dtype=mxfp4"
+    },
+    {
       "op": "OP-A3",
       "case_name": "mla_decode_b1_sq1_kv512_parity",
       "status": "PASS",
-      "cosine": 0.9999957212851883,
-      "rel_l2": 0.002926573183416131,
+      "cosine": 0.999995708651499,
+      "rel_l2": 0.0029309237770099583,
       "negatives_ok": true,
       "deterministic_ok": true,
       "detail": "decode=true B=1 sq=1 kv=512"
@@ -165,8 +185,8 @@
       "op": "OP-A3",
       "case_name": "mla_prefill_sq64_kv256_parity",
       "status": "PASS",
-      "cosine": 0.9999955522462745,
-      "rel_l2": 0.002982531498141924,
+      "cosine": 0.9999955520568006,
+      "rel_l2": 0.0029825950888616583,
       "negatives_ok": true,
       "deterministic_ok": true,
       "detail": "decode=false B=2 sq=32 kv=256"
@@ -315,41 +335,57 @@
       "check": "OP-A1_bf16_sys",
       "status": "PASS",
       "mem_delta_bytes": 0,
-      "host_launch_us": 3.2533499999999997,
+      "host_launch_us": 4.40731,
       "graph_match": true,
-      "detail": "mem_delta=0B host_launch=3.25us graph_match=Some(true)"
+      "detail": "mem_delta=0B host_launch=4.41us graph_match=Some(true)"
     },
     {
       "check": "OP-A1_fp8_sys",
       "status": "PASS",
       "mem_delta_bytes": 0,
-      "host_launch_us": 12.37682,
+      "host_launch_us": 10.561329999999998,
       "graph_match": true,
-      "detail": "mem_delta=0B host_launch=12.38us graph_match=Some(true)"
+      "detail": "mem_delta=0B host_launch=10.56us graph_match=Some(true)"
     },
     {
-      "check": "OP-A2_sys",
+      "check": "OP-A2_bf16_sys",
       "status": "PASS",
       "mem_delta_bytes": 0,
-      "host_launch_us": 13.54336,
+      "host_launch_us": 11.65522,
       "graph_match": true,
-      "detail": "mem_delta=0B host_launch=13.54us graph_match=Some(true)"
+      "detail": "mem_delta=0B host_launch=11.66us graph_match=Some(true)"
+    },
+    {
+      "check": "OP-A2_fp8_sys",
+      "status": "PASS",
+      "mem_delta_bytes": 0,
+      "host_launch_us": 10.983690000000001,
+      "graph_match": true,
+      "detail": "mem_delta=0B host_launch=10.98us graph_match=Some(true)"
+    },
+    {
+      "check": "OP-A2_mxfp4_sys",
+      "status": "PASS",
+      "mem_delta_bytes": 0,
+      "host_launch_us": 11.17011,
+      "graph_match": true,
+      "detail": "mem_delta=0B host_launch=11.17us graph_match=Some(true)"
     },
     {
       "check": "OP-A3_sys",
       "status": "PASS",
       "mem_delta_bytes": 0,
-      "host_launch_us": 11.19061,
+      "host_launch_us": 9.05035,
       "graph_match": true,
-      "detail": "mem_delta=0B host_launch=11.19us graph_match=Some(true)"
+      "detail": "mem_delta=0B host_launch=9.05us graph_match=Some(true)"
     },
     {
       "check": "OP-A4_sys",
       "status": "PASS",
       "mem_delta_bytes": 0,
-      "host_launch_us": 13.558979999999998,
+      "host_launch_us": 10.57099,
       "graph_match": true,
-      "detail": "mem_delta=0B host_launch=13.56us graph_match=Some(true)"
+      "detail": "mem_delta=0B host_launch=10.57us graph_match=Some(true)"
     },
     {
       "check": "ep8_8process_concurrency",
@@ -363,51 +399,51 @@
       "check": "OP-B1_sys",
       "status": "PASS",
       "mem_delta_bytes": 0,
-      "host_launch_us": 6.138920000000001,
+      "host_launch_us": 4.2772,
       "graph_match": true,
-      "detail": "mem_delta=0B host_launch=6.14us graph_match=Some(true)"
+      "detail": "mem_delta=0B host_launch=4.28us graph_match=Some(true)"
     },
     {
       "check": "OP-B2_sys",
       "status": "PASS",
       "mem_delta_bytes": 0,
-      "host_launch_us": 5.66781,
+      "host_launch_us": 4.03661,
       "graph_match": true,
-      "detail": "mem_delta=0B host_launch=5.67us graph_match=Some(true)"
+      "detail": "mem_delta=0B host_launch=4.04us graph_match=Some(true)"
     },
     {
       "check": "OP-B3_sys",
       "status": "PASS",
       "mem_delta_bytes": 0,
-      "host_launch_us": 6.924779999999999,
+      "host_launch_us": 6.874970000000001,
       "graph_match": true,
-      "detail": "mem_delta=0B host_launch=6.92us graph_match=Some(true)"
+      "detail": "mem_delta=0B host_launch=6.87us graph_match=Some(true)"
     },
     {
       "check": "OP-B4_sys",
       "status": "PASS",
       "mem_delta_bytes": 0,
-      "host_launch_us": 10.03548,
+      "host_launch_us": 7.023770000000001,
       "graph_match": true,
-      "detail": "mem_delta=0B host_launch=10.04us graph_match=Some(true)"
+      "detail": "mem_delta=0B host_launch=7.02us graph_match=Some(true)"
     },
     {
       "check": "OP-B5_sys",
       "status": "PASS",
       "mem_delta_bytes": 0,
-      "host_launch_us": 6.81677,
+      "host_launch_us": 4.54169,
       "graph_match": true,
-      "detail": "mem_delta=0B host_launch=6.82us graph_match=Some(true)"
+      "detail": "mem_delta=0B host_launch=4.54us graph_match=Some(true)"
     }
   ],
   "gate3": {
     "baseline": {
-      "beta_peak_gbs": 6763.188520735218,
-      "f_peak_bf16_tflops": 1630.2409162487897,
-      "f_peak_fp8_tflops": 2994.5944658797844,
-      "b_comm_unidir_gbs": 709.7441320454666,
-      "b_comm_bidir_gbs": 1137.592652925721,
-      "p2p_lat_4k_us": 3.6457601189613342
+      "beta_peak_gbs": 6818.158889090096,
+      "f_peak_bf16_tflops": 1634.4097156478508,
+      "f_peak_fp8_tflops": 2986.9305626517976,
+      "b_comm_unidir_gbs": 710.369219049092,
+      "b_comm_bidir_gbs": 1216.9396487407812,
+      "p2p_lat_4k_us": 3.3347201347351074
     },
     "entries": [
       {
@@ -415,179 +451,179 @@
         "shape_name": "decode_m1_qkv_bf16",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 14.208000153303146,
-        "host_gap_ratio": 0.43209656935910273,
-        "bw_gbs": 923.4234134597612,
-        "tflops": 0.9225225125685809,
-        "mbu": 0.13653669576541347,
-        "mfu": 0.0005658810936308235
+        "median_us": 14.14399966597557,
+        "host_gap_ratio": 0.38502168448382584,
+        "bw_gbs": 927.601831860978,
+        "tflops": 0.9266968544640405,
+        "mbu": 0.13604872619575595,
+        "mfu": 0.0005669917680932987
       },
       {
         "op": "OP-A1",
         "shape_name": "decode_m1_qkv_fp8",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 14.431999996304512,
-        "host_gap_ratio": 0.43672915628377135,
-        "bw_gbs": 468.8359202974347,
-        "tflops": 0.9082039913633769,
-        "mbu": 0.06932172877630625,
-        "mfu": 0.0003032811292852486
+        "median_us": 12.927999719977379,
+        "host_gap_ratio": 0.39931488405475474,
+        "bw_gbs": 523.378724207757,
+        "tflops": 1.0138614080990198,
+        "mbu": 0.0767624710308861,
+        "mfu": 0.0003394325334429313
       },
       {
         "op": "OP-A1",
         "shape_name": "decode_m1_kv_bf16",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 15.231999568641186,
-        "host_gap_ratio": 0.4203703842586827,
-        "bw_gbs": 387.9748009031218,
-        "tflops": 0.38722690172227797,
-        "mbu": 0.05736566409669525,
-        "mfu": 0.0002375274095152103
+        "median_us": 14.879999682307243,
+        "host_gap_ratio": 0.36913098891346274,
+        "bw_gbs": 397.15269665138004,
+        "tflops": 0.396387105237185,
+        "mbu": 0.058249258063914275,
+        "mfu": 0.00024252615573816768
       },
       {
         "op": "OP-A1",
         "shape_name": "decode_m1_kv_fp8",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 13.743999879807234,
-        "host_gap_ratio": 0.45443836314249575,
-        "bw_gbs": 221.74854675877265,
-        "tflops": 0.4291501783746178,
-        "mbu": 0.03278757439318971,
-        "mfu": 0.00014330827872165234
+        "median_us": 12.896000407636166,
+        "host_gap_ratio": 0.39988574144812367,
+        "bw_gbs": 236.33001734362117,
+        "tflops": 0.4573697125899166,
+        "mbu": 0.034661852442567545,
+        "mfu": 0.00015312365085041137
       },
       {
         "op": "OP-A1",
         "shape_name": "decode_m32_oproj_bf16",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 9.375999681651592,
-        "host_gap_ratio": 0.5448926401502239,
-        "bw_gbs": 1160.3003806932359,
-        "tflops": 35.7875780069239,
-        "mbu": 0.1715611471033046,
-        "mfu": 0.02195232474551779
+        "median_us": 8.704000152647495,
+        "host_gap_ratio": 0.5060792242340414,
+        "bw_gbs": 1249.8823310212078,
+        "tflops": 38.55058755920834,
+        "mbu": 0.18331669169827874,
+        "mfu": 0.02358685658199699
       },
       {
         "op": "OP-A1",
         "shape_name": "decode_m32_oproj_fp8",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 9.759999811649323,
-        "host_gap_ratio": 0.5281121282222634,
-        "bw_gbs": 591.0032900938393,
-        "tflops": 34.379541647070695,
-        "mbu": 0.08738530476888023,
-        "mfu": 0.011480533353944573
+        "median_us": 9.056000038981438,
+        "host_gap_ratio": 0.484814830505676,
+        "bw_gbs": 636.946993724701,
+        "tflops": 37.05215531754127,
+        "mbu": 0.09341920657553106,
+        "mfu": 0.01240475951494713
       },
       {
         "op": "OP-A1",
         "shape_name": "decode_m128_qkv_bf16",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 14.208000153303146,
-        "host_gap_ratio": 0.43130908362422504,
-        "bw_gbs": 1037.8378266396535,
-        "tflops": 118.08288160877835,
-        "mbu": 0.15345392538707933,
-        "mfu": 0.07243277998474541
+        "median_us": 14.671999961137772,
+        "host_gap_ratio": 0.40065480440284684,
+        "bw_gbs": 1005.0163603501347,
+        "tflops": 114.34852811094865,
+        "mbu": 0.14740289522414712,
+        "mfu": 0.06996319650830204
       },
       {
         "op": "OP-A1",
         "shape_name": "decode_m128_qkv_fp8",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 14.240000396966934,
-        "host_gap_ratio": 0.437769224869976,
-        "bw_gbs": 545.0786364902953,
-        "tflops": 117.8175248055013,
-        "mbu": 0.08059491981025547,
-        "mfu": 0.039343398963668216
+        "median_us": 14.84800036996603,
+        "host_gap_ratio": 0.3715366507346432,
+        "bw_gbs": 522.7586076641347,
+        "tflops": 112.99310063283885,
+        "mbu": 0.07667152029862691,
+        "mfu": 0.037829168861737296
       },
       {
         "op": "OP-A1",
         "shape_name": "decode_m192_lmhead_bf16",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 222.4319949746132,
-        "host_gap_ratio": 0.052568143949216994,
-        "bw_gbs": 6183.628394633526,
-        "tflops": 1142.7080102797697,
-        "mbu": 0.9143066729066,
-        "mfu": 0.7009442585388906
+        "median_us": 222.1599966287613,
+        "host_gap_ratio": 0.04569824730646878,
+        "bw_gbs": 6191.199229708366,
+        "tflops": 1144.1070681358392,
+        "mbu": 0.90804560738751,
+        "mfu": 0.7000124003070647
       },
       {
         "op": "OP-A1",
         "shape_name": "decode_m192_lmhead_fp8",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 122.64000251889229,
-        "host_gap_ratio": 0.0891162769887129,
-        "bw_gbs": 5978.92747015432,
-        "tflops": 2072.527863499067,
-        "mbu": 0.8840397472026047,
-        "mfu": 0.6920896592554736
+        "median_us": 124.23999980092049,
+        "host_gap_ratio": 0.0921933319662135,
+        "bw_gbs": 5901.92917880677,
+        "tflops": 2045.837273078592,
+        "mbu": 0.8656191905780596,
+        "mfu": 0.6849296393627233
       },
       {
         "op": "OP-A1",
         "shape_name": "decode_m8_lmhead_parity_bf16",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 14.047999866306782,
-        "host_gap_ratio": 0.4359800946602445,
-        "bw_gbs": 940.3189155548308,
-        "tflops": 7.464236973086408,
-        "mbu": 0.13903485207781993,
-        "mfu": 0.00457860976171653
+        "median_us": 14.895999804139137,
+        "host_gap_ratio": 0.4256785321567641,
+        "bw_gbs": 886.78841123034,
+        "tflops": 7.039312659688901,
+        "mbu": 0.13006273770611476,
+        "mfu": 0.004306944943054651
       },
       {
         "op": "OP-A1",
         "shape_name": "decode_m8_lmhead_parity_fp8",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 13.743999879807234,
-        "host_gap_ratio": 0.44731128619261273,
-        "bw_gbs": 496.29802529477826,
-        "tflops": 7.62933650443765,
-        "mbu": 0.0733822550965689,
-        "mfu": 0.0025477027328293755
+        "median_us": 15.39199985563755,
+        "host_gap_ratio": 0.44924894682284533,
+        "bw_gbs": 443.16008731650703,
+        "tflops": 6.812474076368598,
+        "mbu": 0.0649970313871122,
+        "mfu": 0.002280760778824561
       },
       {
         "op": "OP-A1",
         "shape_name": "prefill_m2048_shared_up_bf16",
         "regime": "compute",
         "status": "MEASURED",
-        "median_us": 59.1839998960495,
-        "host_gap_ratio": 0.1582538237965519,
-        "bw_gbs": 1470.529334834791,
-        "tflops": 1632.8190782936667,
-        "mbu": 0.21743136840357238,
-        "mfu": 1.0
+        "median_us": 60.11199951171875,
+        "host_gap_ratio": 0.17591647957915896,
+        "bw_gbs": 1447.8275337195075,
+        "tflops": 1607.6118735854195,
+        "mbu": 0.21234875239358414,
+        "mfu": 0.9836039630663789
       },
       {
         "op": "OP-A1",
         "shape_name": "prefill_m2048_shared_up_fp8",
         "regime": "compute",
         "status": "MEASURED",
-        "median_us": 37.42399998009205,
-        "host_gap_ratio": 0.22910863397616196,
-        "bw_gbs": 1443.4065847780907,
-        "tflops": 2582.213665332583,
-        "mbu": 0.21342101885120596,
-        "mfu": 0.8622916040065386
+        "median_us": 38.095999509096146,
+        "host_gap_ratio": 0.2080427114349389,
+        "bw_gbs": 1417.9454193635781,
+        "tflops": 2536.664358600859,
+        "mbu": 0.20796602754923585,
+        "mfu": 0.8492545458936976
       },
       {
         "op": "OP-A1",
         "shape_name": "prefill_m8192_shared_down_bf16",
         "regime": "compute",
         "status": "MEASURED",
-        "median_us": 118.27199906110764,
-        "host_gap_ratio": 0.09157108115353259,
-        "bw_gbs": 1227.913429661108,
-        "tflops": 1634.1444285569341,
-        "mbu": 0.18155836199101294,
+        "median_us": 118.07999759912491,
+        "host_gap_ratio": 0.08498854243149366,
+        "bw_gbs": 1229.9100521075577,
+        "tflops": 1636.8015942560653,
+        "mbu": 0.1803874142733117,
         "mfu": 1.0
       },
       {
@@ -595,179 +631,275 @@
         "shape_name": "prefill_m8192_shared_down_fp8",
         "regime": "compute",
         "status": "MEASURED",
-        "median_us": 69.98399645090103,
-        "host_gap_ratio": 0.14574570770985276,
-        "bw_gbs": 1650.597248773048,
-        "tflops": 2761.6817861437185,
-        "mbu": 0.24405607557921713,
-        "mfu": 0.9222222967450658
+        "median_us": 70.46400010585785,
+        "host_gap_ratio": 0.1231067519410485,
+        "bw_gbs": 1639.3533127052337,
+        "tflops": 2742.869096696835,
+        "mbu": 0.2404392944447809,
+        "mfu": 0.918290211025768
       },
       {
         "op": "OP-A1",
         "shape_name": "prefill_m8192_qkv_fpeak_bf16",
         "regime": "compute",
         "status": "MEASURED",
-        "median_us": 262.9439979791641,
-        "host_gap_ratio": 0.04510688991092398,
-        "bw_gbs": 837.4443291816415,
-        "tflops": 1633.415224918097,
-        "mbu": 0.12382389262315047,
-        "mfu": 1.0
+        "median_us": 262.91200518608093,
+        "host_gap_ratio": 0.04073084011216954,
+        "bw_gbs": 837.5462346960863,
+        "tflops": 1633.6139891977,
+        "mbu": 0.12284052752661202,
+        "mfu": 0.9995131413852154
       },
       {
         "op": "OP-A1",
         "shape_name": "prefill_m8192_qkv_fpeak_fp8",
         "regime": "compute",
         "status": "MEASURED",
-        "median_us": 143.51999759674072,
-        "host_gap_ratio": 0.07824427184306146,
-        "bw_gbs": 1074.2296723916697,
-        "tflops": 2992.5915328314754,
-        "mbu": 0.15883479650141286,
-        "mfu": 0.9993311504876102
+        "median_us": 143.8719928264618,
+        "host_gap_ratio": 0.06710693914064098,
+        "bw_gbs": 1071.6014769181922,
+        "tflops": 2985.269899736903,
+        "mbu": 0.15716874516269902,
+        "mfu": 0.9994440235954396
       },
       {
         "op": "OP-A2",
-        "shape_name": "moe_decode_t6_parity",
+        "shape_name": "moe_decode_t6_parity_bf16",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 105.76000064611435,
-        "host_gap_ratio": 0.09912316108962747,
-        "bw_gbs": 4016.6051191831866,
-        "tflops": 4.015443243244747,
-        "mbu": 0.5938922309896733,
-        "mfu": 0.002463098063128207
+        "median_us": 104.47999835014343,
+        "host_gap_ratio": 0.08203346369954302,
+        "bw_gbs": 4065.8132341884443,
+        "tflops": 4.064637123909535,
+        "mbu": 0.5963212797364187,
+        "mfu": 0.0024869144407272357
       },
       {
         "op": "OP-A2",
-        "shape_name": "moe_decode_t48",
+        "shape_name": "moe_decode_t6_parity_fp8",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 560.2560043334961,
-        "host_gap_ratio": 0.02205988280648206,
-        "bw_gbs": 6065.743613123508,
-        "tflops": 6.063988986680602,
-        "mbu": 0.8968763172173276,
-        "mfu": 0.0037196888669890197
+        "median_us": 68.00000369548798,
+        "host_gap_ratio": 0.1267213862078967,
+        "bw_gbs": 3221.5480602177627,
+        "tflops": 6.245194954719958,
+        "mbu": 0.4724953044688708,
+        "mfu": 0.00209084035391016
       },
       {
         "op": "OP-A2",
-        "shape_name": "moe_decode_t192_skew2x",
+        "shape_name": "moe_decode_t6_parity_mxfp4",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 561.8719756603241,
-        "host_gap_ratio": 0.022382550815079873,
-        "bw_gbs": 6053.546977499096,
-        "tflops": 24.186194629175578,
-        "mbu": 0.8950729317894309,
-        "mfu": 0.014835963438353882
+        "median_us": 59.856001287698746,
+        "host_gap_ratio": 0.13705640077786976,
+        "bw_gbs": 1886.1427020050858,
+        "tflops": 7.094915645280106,
+        "mbu": 0.2766351932664915,
+        "mfu": 0.0023753199133565526
       },
       {
         "op": "OP-A2",
-        "shape_name": "moe_prefill_t12288",
+        "shape_name": "moe_decode_t48_bf16",
+        "regime": "memory",
+        "status": "MEASURED",
+        "median_us": 559.6320033073425,
+        "host_gap_ratio": 0.01847375770209198,
+        "bw_gbs": 6072.507040190946,
+        "tflops": 6.070750457303995,
+        "mbu": 0.8906373610488477,
+        "mfu": 0.003714338209802955
+      },
+      {
+        "op": "OP-A2",
+        "shape_name": "moe_decode_t48_fp8",
+        "regime": "memory",
+        "status": "MEASURED",
+        "median_us": 301.31199955940247,
+        "host_gap_ratio": 0.04016620279045025,
+        "bw_gbs": 5816.304171631563,
+        "tflops": 11.275310126937773,
+        "mbu": 0.8530608139593776,
+        "mfu": 0.003774881903155978
+      },
+      {
+        "op": "OP-A2",
+        "shape_name": "moe_decode_t48_mxfp4",
+        "regime": "memory",
+        "status": "MEASURED",
+        "median_us": 213.79199624061584,
+        "host_gap_ratio": 0.059775651851286464,
+        "bw_gbs": 4224.553284883058,
+        "tflops": 15.891082452761017,
+        "mbu": 0.6196032321339519,
+        "mfu": 0.005320204845556541
+      },
+      {
+        "op": "OP-A2",
+        "shape_name": "moe_decode_t192_skew2x_bf16",
+        "regime": "memory",
+        "status": "MEASURED",
+        "median_us": 563.0720257759094,
+        "host_gap_ratio": 0.10591794273347956,
+        "bw_gbs": 6040.645324748653,
+        "tflops": 24.134647678995773,
+        "mbu": 0.8859642937354304,
+        "mfu": 0.014766583585456251
+      },
+      {
+        "op": "OP-A2",
+        "shape_name": "moe_decode_t192_skew2x_fp8",
+        "regime": "memory",
+        "status": "MEASURED",
+        "median_us": 301.2640029191971,
+        "host_gap_ratio": 0.04258010152750852,
+        "bw_gbs": 5824.649154883096,
+        "tflops": 45.10842592649508,
+        "mbu": 0.8542847489522811,
+        "mfu": 0.015101933232236846
+      },
+      {
+        "op": "OP-A2",
+        "shape_name": "moe_decode_t192_skew2x_mxfp4",
+        "regime": "memory",
+        "status": "MEASURED",
+        "median_us": 212.848000228405,
+        "host_gap_ratio": 0.057806573330129375,
+        "bw_gbs": 4253.789366253915,
+        "tflops": 63.846242132494545,
+        "mbu": 0.6238912051551789,
+        "mfu": 0.021375201329023142
+      },
+      {
+        "op": "OP-A2",
+        "shape_name": "moe_prefill_t12288_bf16",
         "regime": "compute",
         "status": "MEASURED",
-        "median_us": 920.8159744739532,
-        "host_gap_ratio": 0.014338213491912433,
-        "bw_gbs": 3962.8379406478457,
-        "tflops": 944.52192571579,
-        "mbu": 0.585942256155984,
-        "mfu": 0.579375671596533
+        "median_us": 935.920000076294,
+        "host_gap_ratio": 0.015110669823966886,
+        "bw_gbs": 3898.885032590968,
+        "tflops": 929.2790808713369,
+        "mbu": 0.5718383945011417,
+        "mfu": 0.5685716818582343
+      },
+      {
+        "op": "OP-A2",
+        "shape_name": "moe_prefill_t12288_fp8",
+        "regime": "compute",
+        "status": "MEASURED",
+        "median_us": 595.6319868564606,
+        "host_gap_ratio": 0.090006768033207,
+        "bw_gbs": 3261.2201541622608,
+        "tflops": 1460.1816165551122,
+        "mbu": 0.4783138978149394,
+        "mfu": 0.48885690039569
+      },
+      {
+        "op": "OP-A2",
+        "shape_name": "moe_prefill_t12288_mxfp4",
+        "regime": "compute",
+        "status": "MEASURED",
+        "median_us": 535.8560085296631,
+        "host_gap_ratio": 0.03313454337421783,
+        "bw_gbs": 2039.9892183713148,
+        "tflops": 1623.0682563893558,
+        "mbu": 0.29919942488221446,
+        "mfu": 0.543390019401186
       },
       {
         "op": "OP-A3",
         "shape_name": "mla_decode_b1_sq1_kv512_parity",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 16.1920003592968,
-        "host_gap_ratio": 0.4147863864689002,
-        "bw_gbs": 16.189722960911833,
-        "tflops": 1.0361422694983573,
-        "mbu": 0.002393800337115528,
-        "mfu": 0.0006355761649526851
+        "median_us": 16.88000001013279,
+        "host_gap_ratio": 0.43595178002260904,
+        "bw_gbs": 15.529857810582893,
+        "tflops": 0.9939108998773052,
+        "mbu": 0.002277720138706741,
+        "mfu": 0.0006081161231248168
       },
       {
         "op": "OP-A3",
         "shape_name": "mla_decode_b16_sq1_kv8192",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 24.480000138282776,
-        "host_gap_ratio": 0.31139039543047264,
-        "bw_gbs": 428.3398668614369,
-        "tflops": 43.862002366611144,
-        "mbu": 0.06333401258122442,
-        "mfu": 0.026905227276185845
+        "median_us": 23.360000923275948,
+        "host_gap_ratio": 0.3295832563440383,
+        "bw_gbs": 448.87669458745484,
+        "tflops": 45.964973525755376,
+        "mbu": 0.06583546993979761,
+        "mfu": 0.028123287010402825
       },
       {
         "op": "OP-A3",
         "shape_name": "mla_decode_b32_sq6_kv32768",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 56.8000003695488,
-        "host_gap_ratio": 0.16337869948492842,
-        "bw_gbs": 2215.301394037642,
-        "tflops": 226.84686274945446,
-        "mbu": 0.32755280844911583,
-        "mfu": 0.1391492879907791
+        "median_us": 41.359998285770416,
+        "host_gap_ratio": 0.21162545363323723,
+        "bw_gbs": 3042.290261488974,
+        "tflops": 311.53052277647095,
+        "mbu": 0.44620407223965075,
+        "mfu": 0.1906073610514398
       },
       {
         "op": "OP-A3",
         "shape_name": "mla_prefill_sq64_kv256_parity",
         "regime": "compute",
         "status": "MEASURED",
-        "median_us": 23.104000836610794,
-        "host_gap_ratio": 0.3300500233992376,
-        "bw_gbs": 726.1606385251979,
-        "tflops": 46.47428086561266,
-        "mbu": 0.10736956929396045,
-        "mfu": 0.02850761528704035
+        "median_us": 17.231999896466732,
+        "host_gap_ratio": 0.3902800904447562,
+        "bw_gbs": 973.6081766945703,
+        "tflops": 62.3109233084525,
+        "mbu": 0.14279634612981296,
+        "mfu": 0.038124420524356446
       },
       {
         "op": "OP-A3",
         "shape_name": "mla_prefill_packed2048",
         "regime": "compute",
         "status": "MEASURED",
-        "median_us": 442.2079920768738,
-        "host_gap_ratio": 0.02691099773124838,
-        "bw_gbs": 3035.1719192055557,
-        "tflops": 310.8016045266489,
-        "mbu": 0.44877825154511675,
-        "mfu": 0.19064765301180656
+        "median_us": 262.688010931015,
+        "host_gap_ratio": 0.046793260678203934,
+        "bw_gbs": 5109.396790676038,
+        "tflops": 523.2022313652262,
+        "mbu": 0.7493807160832978,
+        "mfu": 0.3201169366261618
       },
       {
         "op": "OP-A4",
         "shape_name": "indexer_sq8_kv1024_parity",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 37.58399933576584,
-        "host_gap_ratio": 0.24403108121115272,
-        "bw_gbs": 9.590464196741006,
-        "tflops": 1.785570061356871,
-        "mbu": 0.0014180388684032186,
-        "mfu": 0.001095279871557571
+        "median_us": 37.36000135540962,
+        "host_gap_ratio": 0.25975935962651847,
+        "bw_gbs": 9.647965388732732,
+        "tflops": 1.7962757378295124,
+        "mbu": 0.0014150396823650853,
+        "mfu": 0.001099036380310246
       },
       {
         "op": "OP-A4",
         "shape_name": "indexer_sq32_kv16384",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 57.61599913239479,
-        "host_gap_ratio": 0.1774466475273646,
-        "bw_gbs": 96.68425582969599,
-        "tflops": 74.5446987065289,
-        "mbu": 0.014295661807041504,
-        "mfu": 0.04572618559841906
+        "median_us": 58.22400003671646,
+        "host_gap_ratio": 0.16861957874567088,
+        "bw_gbs": 95.6746358286474,
+        "tflops": 73.76626980783807,
+        "mbu": 0.014032327111317213,
+        "mfu": 0.04513327906803249
       },
       {
         "op": "OP-B1",
         "shape_name": "rmsnorm_m1_d5120_bf16",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 8.39999970048666,
-        "host_gap_ratio": 0.5872506067151516,
-        "bw_gbs": 3.657142987543227,
+        "median_us": 8.224000222980976,
+        "host_gap_ratio": 0.5801332069751988,
+        "bw_gbs": 3.73540845903149,
         "tflops": 0.0,
-        "mbu": 0.0005407424288604132,
+        "mbu": 0.0005478617497472242,
         "mfu": 0.0
       },
       {
@@ -775,11 +907,11 @@
         "shape_name": "rmsnorm_m32_d5120_fp8_resid",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 8.287999778985977,
-        "host_gap_ratio": 0.5871332891627616,
-        "bw_gbs": 179.76834456217725,
+        "median_us": 7.968000136315823,
+        "host_gap_ratio": 0.5870330102005269,
+        "bw_gbs": 186.98794860825603,
         "tflops": 0.0,
-        "mbu": 0.026580413071589915,
+        "mbu": 0.02742499135763176,
         "mfu": 0.0
       },
       {
@@ -787,11 +919,11 @@
         "shape_name": "rmsnorm_m32_d1280_fp8",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 7.199999876320362,
-        "host_gap_ratio": 0.6232979600990044,
-        "bw_gbs": 28.977778275550154,
+        "median_us": 8.352000266313553,
+        "host_gap_ratio": 0.5807612096972675,
+        "bw_gbs": 24.980842115333235,
         "tflops": 0.0,
-        "mbu": 0.004284632638393468,
+        "mbu": 0.0036638691649303885,
         "mfu": 0.0
       },
       {
@@ -799,11 +931,11 @@
         "shape_name": "rmsnorm_m192_d512_bf16",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 7.488000206649303,
-        "host_gap_ratio": 0.6204063793809351,
-        "bw_gbs": 52.64957119658157,
+        "median_us": 8.0960001796484,
+        "host_gap_ratio": 0.6000807099665139,
+        "bw_gbs": 48.69565109336762,
         "tflops": 0.0,
-        "mbu": 0.007784726247858325,
+        "mbu": 0.007142052845275685,
         "mfu": 0.0
       },
       {
@@ -811,11 +943,11 @@
         "shape_name": "rmsnorm_m8192_d5120_fp8",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 73.34399968385696,
-        "host_gap_ratio": 0.1347517534522313,
-        "bw_gbs": 5164.816776189203,
+        "median_us": 74.12799820303917,
+        "host_gap_ratio": 0.13445158739659765,
+        "bw_gbs": 5110.192224028913,
         "tflops": 0.0,
-        "mbu": 0.7636659484434631,
+        "mbu": 0.7494973800340525,
         "mfu": 0.0
       },
       {
@@ -823,11 +955,11 @@
         "shape_name": "kvnorm_m1_d512_decode",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 6.720000179484487,
-        "host_gap_ratio": 0.6297610094147484,
-        "bw_gbs": 0.5357142714058928,
+        "median_us": 7.74399982765317,
+        "host_gap_ratio": 0.6109660395239437,
+        "bw_gbs": 0.4648760434039144,
         "tflops": 0.0,
-        "mbu": 0.00007921031178762054,
+        "mbu": 0.0000681820489909342,
         "mfu": 0.0
       },
       {
@@ -835,11 +967,11 @@
         "shape_name": "kvnorm_m32_d512_decode",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 7.104000076651573,
-        "host_gap_ratio": 0.6119452194213321,
-        "bw_gbs": 11.74774762099052,
+        "median_us": 8.511999621987343,
+        "host_gap_ratio": 0.5968880499550786,
+        "bw_gbs": 9.804511713607793,
         "tflops": 0.0,
-        "mbu": 0.001737013183200967,
+        "mbu": 0.0014379998872270686,
         "mfu": 0.0
       },
       {
@@ -847,11 +979,11 @@
         "shape_name": "kvnorm_m8192_d512_prefill",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 13.69599997997284,
-        "host_gap_ratio": 0.4471913023879768,
-        "bw_gbs": 1540.8598153372554,
+        "median_us": 14.399999752640724,
+        "host_gap_ratio": 0.435274191911473,
+        "bw_gbs": 1465.5289140633452,
         "tflops": 0.0,
-        "mbu": 0.22783038068702993,
+        "mbu": 0.2149449635748991,
         "mfu": 0.0
       },
       {
@@ -859,47 +991,47 @@
         "shape_name": "router_m1_e384",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 12.799999676644802,
-        "host_gap_ratio": 0.46852869758507687,
-        "bw_gbs": 308.0037577808294,
-        "tflops": 0.307200007760525,
-        "mbu": 0.04554120542943947,
-        "mfu": 0.0001884384109726537
+        "median_us": 13.120000250637531,
+        "host_gap_ratio": 0.4611909646695596,
+        "bw_gbs": 300.4914576742045,
+        "tflops": 0.299707311347721,
+        "mbu": 0.04407222867085546,
+        "mfu": 0.00018337342740826914
       },
       {
         "op": "OP-B3",
         "shape_name": "router_m32_e384",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 21.423999220132828,
-        "host_gap_ratio": 0.34945776891051505,
-        "bw_gbs": 198.90665399182086,
-        "tflops": 5.8732787798906525,
-        "mbu": 0.029410189200255794,
-        "mfu": 0.003602706030348668
+        "median_us": 22.52800017595291,
+        "host_gap_ratio": 0.33556634926753126,
+        "bw_gbs": 189.15908943168094,
+        "tflops": 5.585454501829857,
+        "mbu": 0.027743426415943323,
+        "mfu": 0.003417413913019896
       },
       {
         "op": "OP-B3",
         "shape_name": "router_m8192_e384",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 99.85600039362907,
-        "host_gap_ratio": 0.10352040244561272,
-        "bw_gbs": 883.386633274649,
-        "tflops": 322.58707131289407,
-        "mbu": 0.13061688736995566,
-        "mfu": 0.19787693223598635
+        "median_us": 100.60799866914749,
+        "host_gap_ratio": 0.10776855671757632,
+        "bw_gbs": 876.7837266109041,
+        "tflops": 320.1758820979135,
+        "mbu": 0.12859537902730125,
+        "mfu": 0.1958969522957109
       },
       {
         "op": "OP-B4",
         "shape_name": "mhc_m1_d5120",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 13.36000021547079,
-        "host_gap_ratio": 0.47361398697638873,
-        "bw_gbs": 10.73053874909299,
+        "median_us": 13.952000066637993,
+        "host_gap_ratio": 0.47576782033855475,
+        "bw_gbs": 10.275229308721283,
         "tflops": 0.0,
-        "mbu": 0.0015866094396443774,
+        "mbu": 0.001507038700016647,
         "mfu": 0.0
       },
       {
@@ -907,11 +1039,11 @@
         "shape_name": "mhc_m32_d5120",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 14.495999552309513,
-        "host_gap_ratio": 0.4371291009984877,
-        "bw_gbs": 316.4680009436888,
+        "median_us": 14.960000291466713,
+        "host_gap_ratio": 0.4380414814751109,
+        "bw_gbs": 306.6524004425824,
         "tflops": 0.0,
-        "mbu": 0.04679272209748871,
+        "mbu": 0.04497583664899105,
         "mfu": 0.0
       },
       {
@@ -919,11 +1051,11 @@
         "shape_name": "mhc_m8192_d5120",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 188.1919950246811,
-        "host_gap_ratio": 0.06180416420722523,
-        "bw_gbs": 6240.462671358464,
+        "median_us": 187.9359930753708,
+        "host_gap_ratio": 0.06252402354355639,
+        "bw_gbs": 6248.963281498774,
         "tflops": 0.0,
-        "mbu": 0.9227101465863132,
+        "mbu": 0.9165176968078428,
         "mfu": 0.0
       },
       {
@@ -931,11 +1063,11 @@
         "shape_name": "sampling_b1_v129280",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 12.736000120639801,
-        "host_gap_ratio": 0.48271693136189375,
-        "bw_gbs": 20.301507345385538,
+        "median_us": 13.167999684810638,
+        "host_gap_ratio": 0.48405632652460284,
+        "bw_gbs": 19.63548042139236,
         "tflops": 0.0,
-        "mbu": 0.0030017657031359206,
+        "mbu": 0.0028798801466494973,
         "mfu": 0.0
       },
       {
@@ -943,11 +1075,11 @@
         "shape_name": "sampling_b32_v129280",
         "regime": "memory",
         "status": "MEASURED",
-        "median_us": 22.576000541448593,
-        "host_gap_ratio": 0.3407783463396217,
-        "bw_gbs": 366.49184096223905,
+        "median_us": 22.624000906944275,
+        "host_gap_ratio": 0.3323557541812985,
+        "bw_gbs": 365.7142710536393,
         "tflops": 0.0,
-        "mbu": 0.05418920969578387,
+        "mbu": 0.053638273469811294,
         "mfu": 0.0
       }
     ]

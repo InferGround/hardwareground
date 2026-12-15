@@ -104,6 +104,10 @@ pub struct OpA1Shape {
     pub is_fpeak_probe: bool,
 }
 
+fn default_moe_dtypes() -> Vec<String> {
+    vec!["bf16".to_string()]
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct OpA2Shape {
     pub name: String,
@@ -115,6 +119,8 @@ pub struct OpA2Shape {
     pub hidden: i64,
     pub intermediate: i64,
     pub skew: String,
+    #[serde(default = "default_moe_dtypes")]
+    pub dtypes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

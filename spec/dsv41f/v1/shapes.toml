@@ -153,6 +153,7 @@ total_tokens = 6
 hidden = 5120
 intermediate = 2304
 skew = "uniform"
+dtypes = ["bf16", "fp8", "mxfp4"]
 
 [[op_a2]]
 name = "moe_decode_t48"
@@ -164,6 +165,7 @@ total_tokens = 48
 hidden = 5120
 intermediate = 2304
 skew = "uniform"
+dtypes = ["bf16", "fp8", "mxfp4"]
 
 [[op_a2]]
 name = "moe_decode_t192_skew2x"
@@ -175,6 +177,7 @@ total_tokens = 192
 hidden = 5120
 intermediate = 2304
 skew = "2x"
+dtypes = ["bf16", "fp8", "mxfp4"]
 
 [[op_a2]]
 name = "moe_prefill_t12288"
@@ -186,6 +189,7 @@ total_tokens = 12288
 hidden = 5120
 intermediate = 2304
 skew = "uniform"
+dtypes = ["bf16", "fp8", "mxfp4"]
 
 # ============================================================================
 # OP-A3: Sparse MLA Prefill & Decode

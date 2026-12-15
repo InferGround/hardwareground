@@ -325,11 +325,27 @@ static int32_t validate_moe(const hg_tensor_t* x, const hg_tensor_t* w_gate_up,
         return failf(HG_ERR_SHAPE, "moe: w_gate_up shape[1]=%lld must be even", static_cast<long long>(inter2));
     }
     const int64_t inter = inter2 / 2;
-    if (w_gate_up->shape[2] != hidden ||
-        w_down->shape[0] != num_experts || w_down->shape[1] != hidden || w_down->shape[2] != inter ||
+    const bool w1_fp4 = (w_gate_up->dtype == HG_MXFP4);
+    const bool w2_fp4 = (w_down->dtype == HG_MXFP4);
+    const int64_t exp_w1_cols = w1_fp4 ? (hidden / 2) : hidden;
+    const int64_t exp_w2_cols = w2_fp4 ? (inter / 2) : inter;
+    if ((w1_fp4 && (hidden % 2 != 0)) || (w2_fp4 && (inter % 2 != 0))) {
+        return failf(HG_ERR_SHAPE, "moe: hidden/inter must be even for MXFP4");
+    }
+    if (w_gate_up->shape[2] != exp_w1_cols ||
+        w_down->shape[0] != num_experts || w_down->shape[1] != hidden || w_down->shape[2] != exp_w2_cols ||
         expert_offsets->shape[0] != num_experts + 1 ||
         out->shape[0] != total_tokens || out->shape[1] != hidden) {
         return failf(HG_ERR_SHAPE, "moe: dimension mismatch across operands");
+    }
+    const bool x_fp8 = (x->dtype == HG_FP8_E4M3);
+    const bool w1_quant = (w_gate_up->dtype == HG_FP8_E4M3 || w1_fp4);
+    const bool w2_quant = (w_down->dtype == HG_FP8_E4M3 || w2_fp4);
+    if ((x_fp8 && !x->scale_data) || (w1_quant && !w_gate_up->scale_data) || (w2_quant && !w_down->scale_data)) {
+        return failf(HG_ERR_INVALID, "moe: FP8/MXFP4 operands require scale_data");
+    }
+    if ((x_fp8 || w1_quant || w2_quant) && ((hidden % 32 != 0) || (inter % 32 != 0))) {
+        return failf(HG_ERR_SHAPE, "moe: hidden and intermediate must be divisible by 32 for block quantization");
     }
     return HG_OK;
 }
@@ -360,14 +376,24 @@ int32_t cpu_moe_grouped_gemm(const hg_tensor_t* x, const hg_tensor_t* w_gate_up,
     const auto* offs = static_cast<const int32_t*>(expert_offsets->data);
     const bool interleaved = (w_gate_up->layout_tag == HG_LAYOUT_MOE_INTERLEAVED);
     const bool x_fp8 = (x->dtype == HG_FP8_E4M3);
-    const bool w1_fp8 = (w_gate_up->dtype == HG_FP8_E4M3);
-    const bool w2_fp8 = (w_down->dtype == HG_FP8_E4M3);
+    const bool w1_quant = (w_gate_up->dtype == HG_FP8_E4M3 || w_gate_up->dtype == HG_MXFP4);
+    const bool w2_quant = (w_down->dtype == HG_FP8_E4M3 || w_down->dtype == HG_MXFP4);
+    const int64_t w1_gran_r = (w1_quant && w_gate_up->scale_shape[1] == w_gate_up->shape[1]) ? 1 : 32;
+    const int64_t w2_gran_r = (w2_quant && w_down->scale_shape[1] == w_down->shape[1]) ? 1 : 32;
 
-    auto read_w = [](const hg_tensor_t* w, bool fp8, int64_t e, int64_t r, int64_t c) -> double {
-        double v = static_cast<double>(read_scalar_as_f32(
-            w, e * w->stride[0] + r * w->stride[1] + c * w->stride[2]));
-        if (fp8 && w->scale_data) {
-            int64_t sf_off = e * w->scale_stride[0] + (r / 32) * w->scale_stride[1] + (c / 32) * w->scale_stride[2];
+    auto read_w = [](const hg_tensor_t* w, bool quant, int64_t gran_r, int64_t e, int64_t r, int64_t c) -> double {
+        double v = 0.0;
+        if (w->dtype == HG_MXFP4) {
+            const auto* bp = static_cast<const uint8_t*>(w->data);
+            const uint8_t byte = bp[e * w->stride[0] + r * w->stride[1] + (c >> 1) * w->stride[2]];
+            const uint8_t nib = (c & 1) ? static_cast<uint8_t>(byte >> 4) : (byte & 0x0fu);
+            v = static_cast<double>(e2m1_to_f32(nib));
+        } else {
+            v = static_cast<double>(read_scalar_as_f32(
+                w, e * w->stride[0] + r * w->stride[1] + c * w->stride[2]));
+        }
+        if (quant && w->scale_data) {
+            const int64_t sf_off = e * w->scale_stride[0] + (r / gran_r) * w->scale_stride[1] + (c / 32) * w->scale_stride[2];
             v *= static_cast<double>(read_scale_as_f32(w, sf_off));
         }
         return v;
@@ -392,8 +418,8 @@ int32_t cpu_moe_grouped_gemm(const hg_tensor_t* x, const hg_tensor_t* w_gate_up,
                     if (x_fp8 && x->scale_data) {
                         xv *= static_cast<double>(read_scale_as_f32(x, t * x->scale_stride[0] + (k / 32) * x->scale_stride[1]));
                     }
-                    gv += xv * read_w(w_gate_up, w1_fp8, e, gate_row, k);
-                    uv += xv * read_w(w_gate_up, w1_fp8, e, up_row, k);
+                    gv += xv * read_w(w_gate_up, w1_quant, w1_gran_r, e, gate_row, k);
+                    uv += xv * read_w(w_gate_up, w1_quant, w1_gran_r, e, up_row, k);
                 }
                 if (swiglu_limit > 0.0f) {
                     gv = std::min(gv, static_cast<double>(swiglu_limit));
@@ -404,7 +430,7 @@ int32_t cpu_moe_grouped_gemm(const hg_tensor_t* x, const hg_tensor_t* w_gate_up,
             for (int64_t h = 0; h < hidden; ++h) {
                 double acc = 0.0;
                 for (int64_t i = 0; i < inter; ++i) {
-                    acc += act[static_cast<size_t>(i)] * read_w(w_down, w2_fp8, e, h, i);
+                    acc += act[static_cast<size_t>(i)] * read_w(w_down, w2_quant, w2_gran_r, e, h, i);
                 }
                 write_scalar_from_f32(out, t * out->stride[0] + h * out->stride[1], static_cast<float>(acc));
             }

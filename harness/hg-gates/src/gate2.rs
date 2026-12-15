@@ -14,7 +14,8 @@ use crate::math::{
     f32_slice_to_bytes, i32_slice_to_bytes, sha256_bytes, u16_slice_to_bytes, Rng,
 };
 use crate::ops_data::{
-    make_moe_fixture, maybe_repack_weight, vec_to_bf16_bytes, GemmNtFixture, OpId, RmsNormFixture,
+    make_moe_fixture, maybe_repack_weight, vec_to_bf16_bytes, GemmNtFixture, MoeQuantFixture, OpId,
+    RmsNormFixture,
 };
 use crate::spec::SpecConfig;
 
@@ -253,8 +254,16 @@ fn check_gemm_system_compliance(
     })
 }
 
-fn check_moe_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -> Result<Gate2Entry> {
-    let label = "OP-A2_sys";
+fn check_moe_system_compliance(
+    backend: &LoadedBackend,
+    spec: &SpecConfig,
+    quant_mode: Option<bool>,
+) -> Result<Gate2Entry> {
+    let label = match quant_mode {
+        None => "OP-A2_bf16_sys",
+        Some(false) => "OP-A2_fp8_sys",
+        Some(true) => "OP-A2_mxfp4_sys",
+    };
     let Some(ws_fn) = backend.vt().moe_grouped_gemm_workspace else {
         return Ok(skipped_entry(label, "moe_grouped_gemm_workspace is NULL"));
     };
@@ -263,16 +272,98 @@ fn check_moe_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -> Re
     };
 
     let (ne, tok, h, inter) = if backend.caps.is_reference_cpu != 0 {
-        (4i64, 8i64, 64i64, 32i64)
+        (4i64, 8i64, 128i64, 128i64)
     } else {
         (48i64, 48i64, 5120i64, 2304i64)
     };
+    let stream = backend.stream_create()?;
+
+    if let Some(is_mxfp4) = quant_mode {
+        let fix = MoeQuantFixture::generate(ne, tok, h, inter, is_mxfp4, if is_mxfp4 { 2028 } else { 2027 });
+        let ob = i32_slice_to_bytes(&fix.offsets);
+        let x_buf = backend.malloc(fix.x_bytes.len())?;
+        let sfx_buf = backend.malloc(fix.sfx_bytes.len())?;
+        let w1_buf = backend.malloc(fix.w1_bytes.len())?;
+        let sfw1_buf = backend.malloc(fix.sfw1_bytes.len())?;
+        let w2_buf = backend.malloc(fix.w2_bytes.len())?;
+        let sfw2_buf = backend.malloc(fix.sfw2_bytes.len())?;
+        let off_buf = backend.malloc(ob.len())?;
+        let out_bytes_len = (tok * h * 2) as usize;
+        let out_buf = backend.malloc(out_bytes_len)?;
+        backend.memcpy_h2d_sync(&x_buf, &fix.x_bytes, &stream)?;
+        backend.memcpy_h2d_sync(&sfx_buf, &fix.sfx_bytes, &stream)?;
+        backend.memcpy_h2d_sync(&w1_buf, &fix.w1_bytes, &stream)?;
+        backend.memcpy_h2d_sync(&sfw1_buf, &fix.sfw1_bytes, &stream)?;
+        backend.memcpy_h2d_sync(&w2_buf, &fix.w2_bytes, &stream)?;
+        backend.memcpy_h2d_sync(&sfw2_buf, &fix.sfw2_bytes, &stream)?;
+        backend.memcpy_h2d_sync(&off_buf, &ob, &stream)?;
+        backend.zero_device_buf(&out_buf, &stream)?;
+
+        let kb_h = h / 32;
+        let kb_i = inter / 32;
+        let w_dtype = if is_mxfp4 { HG_MXFP4 } else { HG_FP8_E4M3 };
+        let w1_cols = if is_mxfp4 { h / 2 } else { h };
+        let w2_cols = if is_mxfp4 { inter / 2 } else { inter };
+
+        let mut tx = HgTensor::row_major_2d(x_buf.ptr, tok, h, HG_FP8_E4M3);
+        tx.scale_data = sfx_buf.ptr;
+        tx.scale_ndim = 2;
+        tx.scale_dtype = HG_UE8M0;
+        tx.scale_shape[0] = tok;
+        tx.scale_shape[1] = kb_h;
+        tx.scale_stride[0] = kb_h;
+        tx.scale_stride[1] = 1;
+
+        let mut tw1 = HgTensor::row_major_3d(w1_buf.ptr, ne, 2 * inter, w1_cols, w_dtype);
+        tw1.scale_data = sfw1_buf.ptr;
+        tw1.scale_ndim = 3;
+        tw1.scale_dtype = HG_UE8M0;
+        tw1.scale_shape[0] = ne;
+        tw1.scale_shape[1] = 2 * inter;
+        tw1.scale_shape[2] = kb_h;
+        tw1.scale_stride[0] = 2 * inter * kb_h;
+        tw1.scale_stride[1] = kb_h;
+        tw1.scale_stride[2] = 1;
+
+        let mut tw2 = HgTensor::row_major_3d(w2_buf.ptr, ne, h, w2_cols, w_dtype);
+        tw2.scale_data = sfw2_buf.ptr;
+        tw2.scale_ndim = 3;
+        tw2.scale_dtype = HG_UE8M0;
+        tw2.scale_shape[0] = ne;
+        tw2.scale_shape[1] = h;
+        tw2.scale_shape[2] = kb_i;
+        tw2.scale_stride[0] = h * kb_i;
+        tw2.scale_stride[1] = kb_i;
+        tw2.scale_stride[2] = 1;
+
+        let repacked1 = maybe_repack_weight(backend, &tw1, HG_OP_MOE_GROUPED_GEMM, &stream)?;
+        let repacked2 = maybe_repack_weight(backend, &tw2, HG_OP_MOE_GROUPED_GEMM, &stream)?;
+        let w1_arg = repacked1.as_ref().map_or(&tw1, |r| &r.tensor);
+        let w2_arg = repacked2.as_ref().map_or(&tw2, |r| &r.tensor);
+
+        let toff = HgTensor::row_major_1d(off_buf.ptr, ne + 1, HG_I32);
+        let mut tout = HgTensor::row_major_2d(out_buf.ptr, tok, h, HG_BF16);
+
+        let mut ws_bytes = 0usize;
+        backend.check(
+            unsafe { ws_fn(&tx, w1_arg, w2_arg, &toff, &tout, &mut ws_bytes) },
+            "moe_grouped_gemm_workspace",
+        )?;
+        let ws = backend.malloc(ws_bytes)?;
+
+        return run_sys_compliance_harness(backend, spec, label, &stream, &out_buf, out_bytes_len, || {
+            backend.check(
+                unsafe { run_fn(&tx, w1_arg, w2_arg, &toff, &mut tout, 10.0, ws.ptr, ws.bytes, stream.ptr) },
+                "moe_grouped_gemm",
+            )
+        });
+    }
+
     let (x_u16, w1_u16, w2_u16, offs_i32) = make_moe_fixture(ne, tok, h, inter, 2026);
     let xb = u16_slice_to_bytes(&x_u16);
     let w1b = u16_slice_to_bytes(&w1_u16);
     let w2b = u16_slice_to_bytes(&w2_u16);
     let offb = i32_slice_to_bytes(&offs_i32);
-    let stream = backend.stream_create()?;
     let x_buf = backend.malloc(xb.len())?;
     let w1_buf = backend.malloc(w1b.len())?;
     let w2_buf = backend.malloc(w2b.len())?;
@@ -299,7 +390,7 @@ fn check_moe_system_compliance(backend: &LoadedBackend, spec: &SpecConfig) -> Re
 
     run_sys_compliance_harness(backend, spec, label, &stream, &out_buf, xb.len(), || {
         backend.check(
-            unsafe { run_fn(&tx, &tw1, &tw2, &toff, &mut tout, 0.0, ws.ptr, ws.bytes, stream.ptr) },
+            unsafe { run_fn(&tx, &tw1, &tw2, &toff, &mut tout, 10.0, ws.ptr, ws.bytes, stream.ptr) },
             "moe_grouped_gemm",
         )
     })
@@ -914,7 +1005,13 @@ pub fn run_gate2(
         }
     }
     if ops.contains(&OpId::OpA2) {
-        entries.push(check_moe_system_compliance(backend, spec)?);
+        entries.push(check_moe_system_compliance(backend, spec, None)?);
+        if (backend.caps.supported_quants & HG_QUANT_FP8_UE8M0_32X32) != 0 {
+            entries.push(check_moe_system_compliance(backend, spec, Some(false))?);
+        }
+        if (backend.caps.supported_quants & HG_QUANT_MXFP4_FP8) != 0 {
+            entries.push(check_moe_system_compliance(backend, spec, Some(true))?);
+        }
     }
     if ops.contains(&OpId::OpA3) {
         entries.push(check_mla_system_compliance(backend, spec)?);

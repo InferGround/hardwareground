@@ -15,21 +15,21 @@
 
 ## 8×B200 纯源码真机实测成绩单（`dsv41f/v1`）
 
-实测于 `NVIDIA B200`（`sm_100a` ×8，Broker Job `20261214-232222-5769`，详见 [reports/b200-dsv41f-v1.md](reports/b200-dsv41f-v1.md) 与 [reports/b200-anti-drift-v1.md](reports/b200-anti-drift-v1.md)）：
+实测于 `NVIDIA B200`（`sm_100a` ×8，Broker Job `20261215-072855-6042`，详见 [reports/b200-dsv41f-v1.md](reports/b200-dsv41f-v1.md) 与 [reports/b200-anti-drift-v1.md](reports/b200-anti-drift-v1.md)）：
 
-- **总判定**：**PASS** — **Gate 1 29/29 全绿**、**Gate 2 12/12 全绿**（全部 10 组算子 `0 B` 显存增量、`3.25–13.56 us` Host 启动、100× CUDA Graph Replay 哈希一致、8 卡 8 进程 NVLink P2P EP8 通过、`ldd_b200_pure_source` 通过）、**串联 Anti-Drift 6/6 全绿**
+- **总判定**：**PASS** — **Gate 1 31/31 全绿**（含 `OP-A2` `BF16` / `FP8×FP8` / `FP8×MXFP4`）、**Gate 2 14/14 全绿**（全部算子 `0 B` 显存增量、`4.04–11.66 us` Host 启动、100× CUDA Graph Replay 哈希一致、8 卡 8 进程 NVLink P2P EP8 通过、`ldd_b200_pure_source` 通过）、**串联 Anti-Drift 6/6 全绿**
 - **实测硬件基线**：
-  - `beta_peak`（`RT-04`）：**`6763.19 GB/s`**
-  - `F_peak` BF16 / FP8（`OP-A1`）：**`1630.24 / 2994.59 TFLOPS`**
-  - `B_comm`（`RT-05` GPU 0↔1 NVLink P2P）：**单向 `709.74 GB/s` / 双向 `1137.59 GB/s` / 4KB 延迟 `3.65 us`**
+  - `beta_peak`（`RT-04`）：**`6818.16 GB/s`**
+  - `F_peak` BF16 / FP8（`OP-A1`）：**`1634.41 / 2986.93 TFLOPS`**
+  - `B_comm`（`RT-05` GPU 0↔1 NVLink P2P）：**单向 `710.37 GB/s` / 双向 `1216.94 GB/s` / 4KB 延迟 `3.33 us`**
 - **代表算子 Roofline**：
-  - `OP-A1` `decode_m192_lmhead_bf16 / fp8`：`6183.63 GB/s (91.4% MBU)` / `5978.93 GB/s (88.4% MBU)`
-  - `OP-A1` `prefill_m8192_qkv_fpeak_bf16 / fp8`：`1633.42 TFLOPS (100.0% MFU)` / `2992.59 TFLOPS (99.9% MFU)`
-  - `OP-A2` `moe_decode_t192_skew2x` / `moe_prefill_t12288`：`6053.55 GB/s (89.5% MBU)` / `944.52 TFLOPS (57.9% MFU)`
-  - `OP-A3` `mla_prefill_packed2048`：`3035.17 GB/s (44.9% MBU)`，`310.80 TFLOPS`
-  - `OP-A4` `indexer_sq32_kv16384`：`57.62 us`（`74.54 TFLOPS`，SM100 Tensor Core `Q@K^T` + `DeepSelect`）
-  - `OP-B1` `rmsnorm_m8192_d5120_fp8`：`73.34 us`（`5164.82 GB/s`，`76.4% MBU`）
-  - `OP-B4` `mhc_m8192_d5120`：`6240.46 GB/s (92.3% MBU)`
+  - `OP-A1` `prefill_m8192_qkv_fpeak_bf16 / fp8`：`1633.61 TFLOPS (100.0% MFU)` / `2985.27 TFLOPS (99.9% MFU)`
+  - `OP-A2` `moe_decode_t192_skew2x`（`bf16 / fp8 / mxfp4`）：`563.07 us (88.6% MBU)` / **`301.26 us (85.4% MBU, 5824.7 GB/s)`** / **`212.85 us (62.4% MBU, 4253.8 GB/s)`**
+  - `OP-A2` `moe_prefill_t12288`（`bf16 / fp8 / mxfp4`）：`935.92 us (929.3 TFLOPS)` / **`595.63 us (1460.2 TFLOPS)`** / **`535.86 us (1623.1 TFLOPS)`**
+  - `OP-A3` `mla_prefill_packed2048`：**`262.69 us`**（`5109.40 GB/s`，**`74.9% MBU`**，`523.20 TFLOPS`）
+  - `OP-A4` `indexer_sq32_kv16384`：**`58.22 us`**（`73.77 TFLOPS`，SM100 Tensor Core `Q@K^T` + `DeepSelect`）
+  - `OP-B1` `rmsnorm_m8192_d5120_fp8`：**`74.13 us`**（`5110.19 GB/s`，**`74.9% MBU`**）
+  - `OP-B4` `mhc_m8192_d5120`：**`187.94 us`**（`6248.96 GB/s`，**`91.7% MBU`**）
 
 ## 30 分钟厂商接入步骤
 
