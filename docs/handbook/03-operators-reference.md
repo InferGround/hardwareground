@@ -1,5 +1,7 @@
 # 第 3 章：全部 24 组原语与算子逐项精讲
 
+> **中文版** | [English Edition](en/03-operators-reference.md) | [手册总目录](README.md)
+>
 > 本章是算子与驱动工程师的**核心案头参考手册**。每个算子均包含：**通俗作用、精确数学语义、关键张量与 ABI 约定、常见踩坑点、高性能调优技巧**。  
 > 所有算子的绝对语义基准以 [`backends/cpu-ref/src/`](../../backends/cpu-ref/src/) 中的 C++ 参考代码为准。
 
