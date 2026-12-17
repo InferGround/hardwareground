@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
 #include <limits>
@@ -124,6 +125,66 @@ static bool read_file_when_ready(const std::string& path, int32_t timeout_ms, st
         std::this_thread::sleep_for(std::chrono::microseconds(250));
     }
     return false;
+}
+
+static void cleanup_session_dir_on_destroy(const std::string& session_dir,
+                                           int32_t rank,
+                                           int32_t num_ranks,
+                                           const std::vector<std::string>& created_files) {
+    if (session_dir.empty()) {
+        return;
+    }
+    if (num_ranks <= 1) {
+        for (const auto& f : created_files) {
+            ::unlink(f.c_str());
+        }
+        ::rmdir(session_dir.c_str());
+        return;
+    }
+
+    /* Multi-rank "last rank out" cleanup:
+     * Never unlink peer-visible rendezvous files until every rank has entered
+     * ep_destroy(). Each rank publishes leave_r<rank>.bin and only the rank(s)
+     * observing all num_ranks markers remove the session directory contents. */
+    uint8_t marker = 1;
+    std::string my_leave = session_dir + "/leave_r" + std::to_string(rank) + ".bin";
+    if (!write_file_atomic(my_leave, &marker, sizeof(marker))) {
+        return;
+    }
+
+    for (int32_t r = 0; r < num_ranks; ++r) {
+        std::string p = session_dir + "/leave_r" + std::to_string(r) + ".bin";
+        struct stat st {};
+        if (::stat(p.c_str(), &st) != 0) {
+            return;
+        }
+    }
+
+    std::vector<std::string> non_leave;
+    std::vector<std::string> leave_files;
+    DIR* dir = ::opendir(session_dir.c_str());
+    if (dir != nullptr) {
+        while (struct dirent* ent = ::readdir(dir)) {
+            const char* name = ent->d_name;
+            if (std::strcmp(name, ".") == 0 || std::strcmp(name, "..") == 0) {
+                continue;
+            }
+            std::string full = session_dir + "/" + name;
+            if (std::strncmp(name, "leave_r", 7) == 0) {
+                leave_files.push_back(std::move(full));
+            } else {
+                non_leave.push_back(std::move(full));
+            }
+        }
+        ::closedir(dir);
+    }
+    for (const auto& f : non_leave) {
+        ::unlink(f.c_str());
+    }
+    for (const auto& f : leave_files) {
+        ::unlink(f.c_str());
+    }
+    ::rmdir(session_dir.c_str());
 }
 
 struct EpMetaEntry {
@@ -847,10 +908,7 @@ int32_t cpu_ep_create(const hg_ep_config_t* cfg, hg_ep_handle_t* out_handle) {
 int32_t cpu_ep_destroy(hg_ep_handle_t handle) {
     auto* ctx = static_cast<EpContext*>(handle);
     if (!ctx) return HG_OK;
-    for (const auto& f : ctx->created_files) {
-        ::unlink(f.c_str());
-    }
-    ::rmdir(ctx->session_dir.c_str());
+    cleanup_session_dir_on_destroy(ctx->session_dir, ctx->rank, ctx->num_ranks, ctx->created_files);
     delete ctx;
     return HG_OK;
 }
