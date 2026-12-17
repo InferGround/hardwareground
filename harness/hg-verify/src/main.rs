@@ -37,6 +37,18 @@ struct Args {
     #[arg(long, default_value_t = false, help = "Run chained dsv41f single-layer + 4-step decode anti-drift verification")]
     anti_drift: bool,
 
+    #[arg(long, default_value_t = false, help = "Automatically retest Gate 3 shapes whose two-block jitter exceeds --max-jitter-pct")]
+    retest_on_jitter: bool,
+
+    #[arg(long, default_value_t = 5.0, help = "Jitter threshold (%) for Gate 3 NOISY flag and --retest-on-jitter")]
+    max_jitter_pct: f64,
+
+    #[arg(long, default_value_t = false, help = "Abort Gate 3 if RT-01 rt_mem_info precheck detects an occupied device")]
+    strict_idle: bool,
+
+    #[arg(long, default_value_t = false, help = "Print pure JSON report to stdout (ideal for Coding Agents and CI parsers)")]
+    json_stdout: bool,
+
     #[arg(long, help = "Write Markdown report to this path")]
     report_md: Option<PathBuf>,
 
@@ -57,17 +69,30 @@ struct Args {
     ep_ranks: i32,
 }
 
-fn main() -> Result<()> {
+fn main() {
+    match run_cli() {
+        Ok(true) => process::exit(0),
+        Ok(false) => process::exit(1),
+        Err(err) => {
+            eprintln!("Error: {:?}", err);
+            process::exit(2);
+        }
+    }
+}
+
+fn run_cli() -> Result<bool> {
     let args = Args::parse();
     if args.ep_worker {
         let dir = args.ep_dir.as_deref().unwrap_or("/tmp");
         let tag = args.ep_tag.as_deref().unwrap_or("ep");
-        return run_ep_worker(&args.backend, dir, tag, args.ep_rank, args.ep_ranks);
+        run_ep_worker(&args.backend, dir, tag, args.ep_rank, args.ep_ranks)?;
+        return Ok(true);
     }
     if args.ulysses_worker {
         let dir = args.ep_dir.as_deref().unwrap_or("/tmp");
         let tag = args.ep_tag.as_deref().unwrap_or("ul");
-        return run_ulysses_worker(&args.backend, dir, tag, args.ep_rank, args.ep_ranks);
+        run_ulysses_worker(&args.backend, dir, tag, args.ep_rank, args.ep_ranks)?;
+        return Ok(true);
     }
 
     if args.anti_drift {
@@ -76,11 +101,13 @@ fn main() -> Result<()> {
         let report = hg_gates::anti_drift::run_anti_drift(
             &args.backend,
             ref_path,
+            &args.spec,
             args.device,
             spec.meta.rms_norm_eps,
             spec.meta.hc_eps,
         )?;
         let md = hg_gates::anti_drift::format_anti_drift_markdown(&report);
+        let json_str = serde_json::to_string_pretty(&report)?;
         if let Some(ref md_path) = args.report_md {
             if let Some(parent) = md_path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -91,13 +118,14 @@ fn main() -> Result<()> {
             if let Some(parent) = json_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(json_path, serde_json::to_string_pretty(&report)?)?;
+            std::fs::write(json_path, &json_str)?;
         }
-        println!("{}", md);
-        if !report.overall_pass {
-            process::exit(1);
+        if args.json_stdout {
+            println!("{}", json_str);
+        } else {
+            println!("{}", md);
         }
-        return Ok(());
+        return Ok(report.overall_pass);
     }
 
     let gate = GateMode::parse(&args.gate)?;
@@ -121,15 +149,19 @@ fn main() -> Result<()> {
         device_id: args.device,
         strict_b200: args.strict_b200,
         all_shapes: args.all_shapes,
+        retest_on_jitter: args.retest_on_jitter,
+        max_jitter_pct: args.max_jitter_pct,
+        strict_idle: args.strict_idle,
         report_md: args.report_md,
         report_json: args.report_json,
     };
 
     let report = run_verification(&cfg)?;
-    println!("{}", hg_gates::format_markdown(&report));
-
-    if !report.overall_pass {
-        process::exit(1);
+    if args.json_stdout {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("{}", hg_gates::format_markdown(&report));
     }
-    Ok(())
+
+    Ok(report.overall_pass)
 }

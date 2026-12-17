@@ -43,6 +43,7 @@ fn quantize_fp8_block32(src: &[f32], rows: usize, cols: usize) -> (Vec<u8>, Vec<
     (data, sf)
 }
 use crate::ops_data::{maybe_repack_weight, vec_to_bf16_bytes};
+use crate::{collect_provenance, ReportProvenance};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AntiDriftStage {
@@ -56,6 +57,7 @@ pub struct AntiDriftStage {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AntiDriftReport {
+    pub provenance: ReportProvenance,
     pub target_backend: String,
     pub ref_backend: String,
     pub broker_job_id: Option<String>,
@@ -989,10 +991,12 @@ fn run_chained_layer(backend: &LoadedBackend, w: &LayerWeights, eps: f32, hc_eps
 pub fn run_anti_drift(
     backend_path: &Path,
     ref_backend_path: &Path,
+    spec_path: &Path,
     device_id: i32,
     eps: f32,
     hc_eps: f32,
 ) -> Result<AntiDriftReport> {
+    let provenance = collect_provenance(backend_path, Some(ref_backend_path), spec_path)?;
     let target = LoadedBackend::load(backend_path, device_id, true, None)
         .with_context(|| format!("failed to load target backend {}", backend_path.display()))?;
     let reference = LoadedBackend::load(ref_backend_path, 0, true, None)
@@ -1061,6 +1065,7 @@ pub fn run_anti_drift(
     }
     let broker_job_id = std::env::var("DS_B200_JOB_ID").ok().filter(|s| !s.is_empty());
     Ok(AntiDriftReport {
+        provenance,
         target_backend: target.caps.backend_name_str(),
         ref_backend: reference.caps.backend_name_str(),
         broker_job_id,
@@ -1078,8 +1083,15 @@ pub fn format_anti_drift_markdown(r: &AntiDriftReport) -> String {
         s.push_str(&format!("- **Broker Job ID**: `{}`\n", jid));
     }
     s.push_str(&format!(
-        "- **Overall Verdict**: **{}**\n\n",
+        "- **Overall Verdict**: **{}**\n",
         if r.overall_pass { "PASS" } else { "FAIL" }
+    ));
+    s.push_str(&format!(
+        "- **Provenance**: `backend_sha256={}` ({} B) | `spec_sha256={}` | `utc={}`\n\n",
+        &r.provenance.backend_sha256[..16.min(r.provenance.backend_sha256.len())],
+        r.provenance.backend_size_bytes,
+        &r.provenance.spec_sha256[..16.min(r.provenance.spec_sha256.len())],
+        r.provenance.timestamp_utc
     ));
     s.push_str("| Stage | Status | Cosine | Rel L2 | Exact Match | Detail |\n");
     s.push_str("| -- | -- | -- | -- | -- | -- |\n");

@@ -255,7 +255,7 @@ impl GemmNtFixture {
         let d_buf = backend.malloc(d_elems * 2)?;
         backend.memcpy_h2d_sync(&a_buf, &self.a_bytes, &stream)?;
         backend.memcpy_h2d_sync(&b_buf, &self.b_bytes, &stream)?;
-        backend.zero_device_buf(&d_buf, &stream)?;
+        backend.fill_device_buf(&d_buf, 0xA5, &stream)?;
 
         let sfa_buf = if self.is_fp8 {
             let buf = backend.malloc(self.sfa_bytes.len())?;
@@ -383,14 +383,14 @@ impl RmsNormFixture {
         };
         let res_out_buf = if self.has_residual {
             let b = backend.malloc(x_bytes.len())?;
-            backend.zero_device_buf(&b, &stream)?;
+            backend.fill_device_buf(&b, 0xA5, &stream)?;
             Some(b)
         } else {
             None
         };
         let y_origin_buf = if self.do_quant {
             let b = backend.malloc(x_bytes.len())?;
-            backend.zero_device_buf(&b, &stream)?;
+            backend.fill_device_buf(&b, 0xA5, &stream)?;
             Some(b)
         } else {
             None
@@ -402,9 +402,13 @@ impl RmsNormFixture {
             (self.m * self.d * 2) as usize
         };
         let y_buf = backend.malloc(y_bytes_len)?;
-        backend.zero_device_buf(&y_buf, &stream)?;
+        backend.fill_device_buf(&y_buf, 0xA5, &stream)?;
 
-        let groups = (self.d / (self.group_size as i64)) as usize;
+        let groups = if self.do_quant && self.group_size > 0 {
+            (self.d / (self.group_size as i64)) as usize
+        } else {
+            0
+        };
         let sf_len = if self.do_quant {
             (self.m as usize) * groups
         } else {
@@ -412,7 +416,7 @@ impl RmsNormFixture {
         };
         let sf_buf = if self.do_quant {
             let b = backend.malloc(sf_len)?;
-            backend.zero_device_buf(&b, &stream)?;
+            backend.fill_device_buf(&b, 0xA5, &stream)?;
             Some(b)
         } else {
             None
@@ -579,7 +583,7 @@ pub fn run_moe_on_backend(
     backend.memcpy_h2d_sync(&w1_buf, &w1b, &stream)?;
     backend.memcpy_h2d_sync(&w2_buf, &w2b, &stream)?;
     backend.memcpy_h2d_sync(&off_buf, &ob, &stream)?;
-    backend.zero_device_buf(&out_buf, &stream)?;
+    backend.fill_device_buf(&out_buf, 0xA5, &stream)?;
 
     let tx = HgTensor::row_major_2d(x_buf.ptr, total_tokens, hidden, HG_BF16);
     let tw1 = HgTensor::row_major_3d(w1_buf.ptr, num_experts, 2 * intermediate, hidden, HG_BF16);
@@ -751,7 +755,7 @@ impl MoeQuantFixture {
         backend.memcpy_h2d_sync(&w2_buf, &self.w2_bytes, &stream)?;
         backend.memcpy_h2d_sync(&sfw2_buf, &self.sfw2_bytes, &stream)?;
         backend.memcpy_h2d_sync(&off_buf, &ob, &stream)?;
-        backend.zero_device_buf(&out_buf, &stream)?;
+        backend.fill_device_buf(&out_buf, 0xA5, &stream)?;
 
         let kb_h = self.hidden / 32;
         let kb_i = self.intermediate / 32;
@@ -903,7 +907,7 @@ pub fn run_mla_on_backend(
     backend.memcpy_h2d_sync(&idx_buf, &idxb, &stream)?;
     backend.memcpy_h2d_sync(&pos_buf, &posb, &stream)?;
     backend.memcpy_h2d_sync(&cs_buf, &csb, &stream)?;
-    backend.zero_device_buf(&out_buf, &stream)?;
+    backend.fill_device_buf(&out_buf, 0xA5, &stream)?;
 
     let tq = HgTensor::row_major_3d(q_buf.ptr, total_q, n_heads, head_dim, HG_BF16);
     let tkv = HgTensor::row_major_3d(kv_buf.ptr, seq_kv, 1, head_dim, HG_BF16);
@@ -1014,8 +1018,8 @@ pub fn run_indexer_on_backend(
     backend.memcpy_h2d_sync(&w_buf, &wb, &stream)?;
     backend.memcpy_h2d_sync(&s_buf, &sb, &stream)?;
     backend.memcpy_h2d_sync(&e_buf, &eb, &stream)?;
-    backend.zero_device_buf(&scores_buf, &stream)?;
-    backend.zero_device_buf(&topk_buf, &stream)?;
+    backend.fill_device_buf(&scores_buf, 0xA5, &stream)?;
+    backend.fill_device_buf(&topk_buf, 0xA5, &stream)?;
 
     let tq = HgTensor::row_major_3d(q_buf.ptr, seq_q, n_heads, head_dim, HG_BF16);
     let tk = HgTensor::row_major_2d(k_buf.ptr, seq_kv, head_dim, HG_BF16);
@@ -1162,7 +1166,7 @@ pub fn run_ep_single_rank_on_backend(
         backend.memcpy_h2d_sync(&x_buf, &xb, &stream)?;
         backend.memcpy_h2d_sync(&idx_buf, &idxb, &stream)?;
         backend.memcpy_h2d_sync(&w_buf, &wb, &stream)?;
-        backend.zero_device_buf(&out_buf, &stream)?;
+        backend.fill_device_buf(&out_buf, 0xA5, &stream)?;
 
         let tx = HgTensor::row_major_2d(x_buf.ptr, tokens_per_rank, hidden, HG_F32);
         let tidx = HgTensor::row_major_2d(idx_buf.ptr, tokens_per_rank, topk, HG_I32);
@@ -1294,7 +1298,7 @@ pub fn run_kv_norm_rope_on_backend(
     backend.memcpy_h2d_sync(&pos_buf, &posb, &stream)?;
     backend.memcpy_h2d_sync(&cs_buf, &csb, &stream)?;
     backend.memcpy_h2d_sync(&slot_buf, &slotb, &stream)?;
-    backend.zero_device_buf(&out_buf, &stream)?;
+    backend.fill_device_buf(&out_buf, 0xA5, &stream)?;
     backend.zero_device_buf(&cache_buf, &stream)?;
 
     let tkv = HgTensor::row_major_3d(kv_buf.ptr, n, 1, d, HG_BF16);
@@ -1380,8 +1384,8 @@ pub fn run_router_gate_on_backend(
     backend.memcpy_h2d_sync(&x_buf, &xb, &stream)?;
     backend.memcpy_h2d_sync(&w_buf, &wb, &stream)?;
     backend.memcpy_h2d_sync(&b_buf, &bb, &stream)?;
-    backend.zero_device_buf(&out_idx_buf, &stream)?;
-    backend.zero_device_buf(&out_w_buf, &stream)?;
+    backend.fill_device_buf(&out_idx_buf, 0xA5, &stream)?;
+    backend.fill_device_buf(&out_w_buf, 0xA5, &stream)?;
 
     let tx = HgTensor::row_major_2d(x_buf.ptr, tokens, hidden, HG_BF16);
     let tw = HgTensor::row_major_2d(w_buf.ptr, num_experts, hidden, HG_BF16);
@@ -1779,7 +1783,7 @@ pub fn run_engram_gate_on_backend(
     backend.memcpy_h2d_sync(&x_buf, &xb, &stream)?;
     backend.memcpy_h2d_sync(&kv_buf, &kvb, &stream)?;
     backend.memcpy_h2d_sync(&wf_buf, &wfb, &stream)?;
-    backend.zero_device_buf(&out_buf, &stream)?;
+    backend.fill_device_buf(&out_buf, 0xA5, &stream)?;
 
     let tx = HgTensor::row_major_3d(x_buf.ptr, tokens, hc_mult, hidden, HG_BF16);
     let tkv = HgTensor::row_major_3d(kv_buf.ptr, tokens, hc_mult + 1, hidden, HG_BF16);
@@ -1864,7 +1868,7 @@ pub fn run_draft_confidence_on_backend(
     let out_buf = backend.malloc((rows * 4) as usize)?;
     backend.memcpy_h2d_sync(&x0_buf, &x0b, &stream)?;
     backend.memcpy_h2d_sync(&w_buf, &wb, &stream)?;
-    backend.zero_device_buf(&out_buf, &stream)?;
+    backend.fill_device_buf(&out_buf, 0xA5, &stream)?;
 
     let tx0 = HgTensor::row_major_2d(x0_buf.ptr, rows, n_embed, HG_BF16);
     let tx1 = x1_buf
@@ -1957,7 +1961,7 @@ pub fn run_vision_tower_on_backend(
     backend.memcpy_h2d_sync(&v_buf, &vb, &stream)?;
     backend.memcpy_h2d_sync(&cs_buf, &csb, &stream)?;
     backend.memcpy_h2d_sync(&cu_buf, &cub, &stream)?;
-    backend.zero_device_buf(&out_buf, &stream)?;
+    backend.fill_device_buf(&out_buf, 0xA5, &stream)?;
 
     let mut tq = HgTensor::row_major_3d(q_buf.ptr, total, n_heads, head_dim, HG_BF16);
     let mut tk = HgTensor::row_major_3d(k_buf.ptr, total, n_heads, head_dim, HG_BF16);
@@ -2048,8 +2052,8 @@ pub fn run_adaln_on_backend(
     backend.memcpy_h2d_sync(&m_buf, &mb, &stream)?;
     backend.memcpy_h2d_sync(&oth_buf, &ob, &stream)?;
     backend.memcpy_h2d_sync(&i_buf, &ib, &stream)?;
-    backend.zero_device_buf(&mod_out_buf, &stream)?;
-    backend.zero_device_buf(&gate_out_buf, &stream)?;
+    backend.fill_device_buf(&mod_out_buf, 0xA5, &stream)?;
+    backend.fill_device_buf(&gate_out_buf, 0xA5, &stream)?;
 
     let tx = HgTensor::row_major_2d(x_buf.ptr, rows, hidden, HG_BF16);
     let tw = HgTensor::row_major_1d(w_buf.ptr, hidden, HG_BF16);
@@ -2142,8 +2146,8 @@ pub fn run_qknorm_rope_3d_on_backend(
     backend.memcpy_h2d_sync(&kw_buf, &kwb, &stream)?;
     backend.memcpy_h2d_sync(&cs_buf, &csb, &stream)?;
     backend.memcpy_h2d_sync(&p_buf, &pb, &stream)?;
-    backend.zero_device_buf(&qo_buf, &stream)?;
-    backend.zero_device_buf(&ko_buf, &stream)?;
+    backend.fill_device_buf(&qo_buf, 0xA5, &stream)?;
+    backend.fill_device_buf(&ko_buf, 0xA5, &stream)?;
 
     let tq = HgTensor::row_major_3d(q_buf.ptr, tokens, hq, hd, HG_BF16);
     let tk = HgTensor::row_major_3d(k_buf.ptr, tokens, hk, hd, HG_BF16);
@@ -2223,7 +2227,7 @@ pub fn run_dit_attn_varlen_on_backend(
     backend.memcpy_h2d_sync(&k_buf, &kb, &stream)?;
     backend.memcpy_h2d_sync(&v_buf, &vb, &stream)?;
     backend.memcpy_h2d_sync(&cu_buf, &cub, &stream)?;
-    backend.zero_device_buf(&out_buf, &stream)?;
+    backend.fill_device_buf(&out_buf, 0xA5, &stream)?;
 
     let in_dtype = if is_fp8 { HG_FP8_E4M3 } else { HG_BF16 };
     let tq = HgTensor::row_major_3d(q_buf.ptr, total, hq, hd, in_dtype);
@@ -2284,8 +2288,8 @@ pub fn run_ulysses_relayout_on_backend(
     backend.memcpy_h2d_sync(&k_buf, &kb, &stream)?;
     backend.memcpy_h2d_sync(&v_buf, &vb, &stream)?;
     backend.memcpy_h2d_sync(&merge_in_buf, &qb, &stream)?;
-    backend.zero_device_buf(&packed_buf, &stream)?;
-    backend.zero_device_buf(&merge_out_buf, &stream)?;
+    backend.fill_device_buf(&packed_buf, 0xA5, &stream)?;
+    backend.fill_device_buf(&merge_out_buf, 0xA5, &stream)?;
 
     let tq = HgTensor::row_major_3d(q_buf.ptr, local_rows, n_heads, head_dim, HG_BF16);
     let tk = HgTensor::row_major_3d(k_buf.ptr, local_rows, n_heads, head_dim, HG_BF16);
@@ -2357,7 +2361,7 @@ pub fn run_swiglu_quant_on_backend(
 
     let out_bytes_len = if do_quant { (rows * ffn_dim) as usize } else { (rows * ffn_dim * 2) as usize };
     let out_buf = backend.malloc(out_bytes_len)?;
-    backend.zero_device_buf(&out_buf, &stream)?;
+    backend.fill_device_buf(&out_buf, 0xA5, &stream)?;
 
     let kb = ffn_dim / 32;
     let sf_bytes_len = if do_quant {
@@ -2463,7 +2467,7 @@ pub fn run_temporal_groupnorm_silu_on_backend(
     backend.memcpy_h2d_sync(&x_buf, &xb, &stream)?;
     backend.memcpy_h2d_sync(&w_buf, &wb, &stream)?;
     backend.memcpy_h2d_sync(&b_buf, &bb, &stream)?;
-    backend.zero_device_buf(&out_buf, &stream)?;
+    backend.fill_device_buf(&out_buf, 0xA5, &stream)?;
 
     let dt = if is_bf16 { HG_BF16 } else { HG_F32 };
     let tx = HgTensor::row_major_3d(x_buf.ptr, frames, channels, spatial, dt);
@@ -2549,7 +2553,7 @@ pub fn run_ulysses_worker(
     let s_buf = backend.malloc(send_bytes.len())?;
     let r_buf = backend.malloc(send_bytes.len())?;
     backend.memcpy_h2d_sync(&s_buf, &send_bytes, &stream)?;
-    backend.zero_device_buf(&r_buf, &stream)?;
+    backend.fill_device_buf(&r_buf, 0xA5, &stream)?;
 
     let ts = HgTensor::row_major_2d(s_buf.ptr, num_ranks as i64, chunk_elems, HG_BF16);
     let mut tr = HgTensor::row_major_2d(r_buf.ptr, num_ranks as i64, chunk_elems, HG_BF16);

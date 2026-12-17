@@ -850,9 +850,36 @@ impl LoadedBackend {
         stream.sync()
     }
 
+    pub fn memcpy_d2d_async(
+        &self,
+        dst: &DeviceBuffer<'_>,
+        src: &DeviceBuffer<'_>,
+        bytes: usize,
+        stream: &Stream<'_>,
+    ) -> Result<()> {
+        if bytes > dst.bytes || bytes > src.bytes {
+            bail!(
+                "memcpy_d2d overflow: bytes {} > dst {} or src {}",
+                bytes,
+                dst.bytes,
+                src.bytes
+            );
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        let f = self.vt().rt_memcpy_async.context("rt_memcpy_async is NULL")?;
+        let rc = unsafe { f(dst.ptr, src.ptr as *const c_void, bytes, HG_MEMCPY_D2D, stream.ptr) };
+        self.check(rc, "rt_memcpy_async(D2D)")
+    }
+
+    pub fn fill_device_buf(&self, dst: &DeviceBuffer<'_>, byte: u8, stream: &Stream<'_>) -> Result<()> {
+        let pattern = vec![byte; dst.bytes];
+        self.memcpy_h2d_sync(dst, &pattern, stream)
+    }
+
     pub fn zero_device_buf(&self, dst: &DeviceBuffer<'_>, stream: &Stream<'_>) -> Result<()> {
-        let zeros = vec![0u8; dst.bytes];
-        self.memcpy_h2d_sync(dst, &zeros, stream)
+        self.fill_device_buf(dst, 0u8, stream)
     }
 }
 

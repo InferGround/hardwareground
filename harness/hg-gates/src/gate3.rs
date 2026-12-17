@@ -1,7 +1,7 @@
 //! Gate 3: Empirical Roofline measurement (`beta_peak`, `F_peak`, `B_comm`,
 //! Graph-Replay median latency, MBU, MFU, and Host Gap) across all Phase 1 ops.
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use hg_abi_sys::*;
 use serde::Serialize;
 use std::ptr;
@@ -18,14 +18,59 @@ use crate::spec::{
     SpecConfig,
 };
 
+#[derive(Debug, Clone)]
+pub struct Gate3Config {
+    pub all_shapes: bool,
+    pub retest_on_jitter: bool,
+    pub max_jitter_pct: f64,
+    pub max_retests: usize,
+    pub allow_occupied: bool,
+    pub occupied_warn_mb: f64,
+}
+
+impl Default for Gate3Config {
+    fn default() -> Self {
+        Self {
+            all_shapes: false,
+            retest_on_jitter: false,
+            max_jitter_pct: 5.0,
+            max_retests: 2,
+            allow_occupied: true,
+            occupied_warn_mb: 4096.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TimingOpts {
+    warmups: usize,
+    iters: usize,
+    retest_on_jitter: bool,
+    max_jitter_pct: f64,
+    max_retests: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TimingSample {
+    median_us: f64,
+    host_gap_ratio: f64,
+    jitter_pct: f64,
+    retests: usize,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HardwareBaseline {
     pub beta_peak_gbs: f64,
+    pub beta_rw_peak_gbs: f64,
+    pub launch_floor_t0_us: f64,
     pub f_peak_bf16_tflops: f64,
     pub f_peak_fp8_tflops: f64,
     pub b_comm_unidir_gbs: Option<f64>,
     pub b_comm_bidir_gbs: Option<f64>,
     pub p2p_lat_4k_us: Option<f64>,
+    pub precheck_used_mb: Option<f64>,
+    pub precheck_total_mb: Option<f64>,
+    pub device_occupied_warning: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -33,9 +78,15 @@ pub struct Gate3Entry {
     pub op: String,
     pub shape_name: String,
     pub regime: String, // "memory" or "compute"
-    pub status: String,
+    pub status: String, // "MEASURED", "L2_RESIDENT", "NOISY"
+    pub bound_by: String, // "launch_bound", "memory_bound", "compute_bound", "l2_resident"
+    pub bw_anchor: String, // "ro" or "rw"
     pub median_us: f64,
+    pub floor_us: f64,
+    pub roofline_eff: f64,
     pub host_gap_ratio: f64,
+    pub jitter_pct: f64,
+    pub retests: usize,
     pub bw_gbs: f64,
     pub tflops: f64,
     pub mbu: f64,
@@ -64,14 +115,13 @@ fn median_f64(vals: &mut [f64]) -> f64 {
 fn measure_graph_or_eager<F>(
     backend: &LoadedBackend,
     stream: &Stream<'_>,
-    warmups: usize,
-    iters: usize,
+    opts: &TimingOpts,
     mut launch: F,
-) -> Result<(f64, f64)>
+) -> Result<TimingSample>
 where
     F: FnMut() -> Result<()>,
 {
-    for _ in 0..warmups {
+    for _ in 0..opts.warmups {
         launch()?;
     }
     stream.sync()?;
@@ -84,60 +134,220 @@ where
 
     let e0 = backend.event_create()?;
     let e1 = backend.event_create()?;
-    let mut dev_us = Vec::with_capacity(iters);
-    let wall_start = Instant::now();
-    for _ in 0..iters {
-        e0.record(stream)?;
-        if let Some(ref g) = graph {
-            g.launch(stream)?;
-        } else {
-            launch()?;
+    let n1 = (opts.iters / 2).max(2);
+    let n2 = (opts.iters.saturating_sub(n1)).max(2);
+    let is_cpu = backend.caps.is_reference_cpu != 0;
+
+    let mut run_pass = |graph_ref: Option<&GraphExec<'_>>| -> Result<(f64, f64, f64)> {
+        let mut blk1 = Vec::with_capacity(n1);
+        let mut blk2 = Vec::with_capacity(n2);
+        let wall_start = Instant::now();
+        for _ in 0..n1 {
+            e0.record(stream)?;
+            if let Some(g) = graph_ref {
+                g.launch(stream)?;
+            } else {
+                launch()?;
+            }
+            e1.record(stream)?;
+            stream.sync()?;
+            blk1.push((e0.elapsed_ms(&e1)? as f64) * 1000.0);
         }
-        e1.record(stream)?;
-        stream.sync()?;
-        dev_us.push((e0.elapsed_ms(&e1)? as f64) * 1000.0);
-    }
-    let wall_total_us = wall_start.elapsed().as_secs_f64() * 1e6;
-    let sum_dev_us: f64 = dev_us.iter().sum();
-    let host_gap = if wall_total_us > sum_dev_us && wall_total_us > 0.0 {
-        (wall_total_us - sum_dev_us) / wall_total_us
-    } else {
-        0.0
+        for _ in 0..n2 {
+            e0.record(stream)?;
+            if let Some(g) = graph_ref {
+                g.launch(stream)?;
+            } else {
+                launch()?;
+            }
+            e1.record(stream)?;
+            stream.sync()?;
+            blk2.push((e0.elapsed_ms(&e1)? as f64) * 1000.0);
+        }
+        let wall_total_us = wall_start.elapsed().as_secs_f64() * 1e6;
+        let mut all = Vec::with_capacity(n1 + n2);
+        all.extend_from_slice(&blk1);
+        all.extend_from_slice(&blk2);
+        let sum_dev_us: f64 = all.iter().sum();
+        let host_gap = if wall_total_us > sum_dev_us && wall_total_us > 0.0 {
+            (wall_total_us - sum_dev_us) / wall_total_us
+        } else {
+            0.0
+        };
+        let m1 = median_f64(&mut blk1);
+        let m2 = median_f64(&mut blk2);
+        let denom = m1.min(m2);
+        let jitter_pct = if denom > 0.0 {
+            ((m1 - m2).abs() / denom) * 100.0
+        } else {
+            0.0
+        };
+        Ok((median_f64(&mut all), host_gap, jitter_pct))
     };
-    Ok((median_f64(&mut dev_us), host_gap))
+
+    let (mut best_med, mut best_gap, mut best_jitter) = run_pass(graph.as_ref())?;
+    let mut retests = 0usize;
+    if opts.retest_on_jitter && !is_cpu && best_jitter > opts.max_jitter_pct {
+        for _ in 0..opts.max_retests {
+            retests += 1;
+            let (m, g, j) = run_pass(graph.as_ref())?;
+            if j < best_jitter {
+                best_med = m;
+                best_gap = g;
+                best_jitter = j;
+            }
+            if best_jitter <= opts.max_jitter_pct {
+                break;
+            }
+        }
+    }
+
+    Ok(TimingSample {
+        median_us: best_med,
+        host_gap_ratio: best_gap,
+        jitter_pct: best_jitter,
+        retests,
+    })
+}
+
+fn measure_rw_hbm_bw(backend: &LoadedBackend, probe_bytes: usize) -> Result<f64> {
+    if backend.vt().rt_memcpy_async.is_none() {
+        return Ok(0.0);
+    }
+    let eff_bytes = if let Ok((free_b, _)) = backend.mem_info() {
+        probe_bytes.min((free_b / 4).max(1024 * 1024))
+    } else {
+        probe_bytes
+    };
+    let stream = backend.stream_create()?;
+    let src = backend.malloc(eff_bytes)?;
+    let dst = backend.malloc(eff_bytes)?;
+    backend.zero_device_buf(&src, &stream)?;
+    backend.zero_device_buf(&dst, &stream)?;
+
+    let e0 = backend.event_create()?;
+    let e1 = backend.event_create()?;
+    // Warmup
+    backend.memcpy_d2d_async(&dst, &src, eff_bytes, &stream)?;
+    stream.sync()?;
+
+    let mut samples = Vec::with_capacity(3);
+    for _ in 0..3 {
+        e0.record(&stream)?;
+        for _ in 0..3 {
+            backend.memcpy_d2d_async(&dst, &src, eff_bytes, &stream)?;
+        }
+        e1.record(&stream)?;
+        stream.sync()?;
+        let sec = ((e0.elapsed_ms(&e1)? as f64) * 1e-3).max(1e-9);
+        // D2D copy reads eff_bytes and writes eff_bytes => 2 * eff_bytes per iter.
+        let gbs = (2.0 * (eff_bytes as f64) * 3.0) / sec / 1e9;
+        samples.push(gbs);
+    }
+    Ok(median_f64(&mut samples).max(0.0))
+}
+
+fn measure_launch_floor_t0(backend: &LoadedBackend, opts: &TimingOpts) -> Result<f64> {
+    if backend.vt().rt_memcpy_async.is_none() {
+        return Ok(0.0);
+    }
+    let stream = backend.stream_create()?;
+    let src = backend.malloc(64)?;
+    let dst = backend.malloc(64)?;
+    backend.zero_device_buf(&src, &stream)?;
+    backend.zero_device_buf(&dst, &stream)?;
+    let t0_opts = TimingOpts {
+        warmups: opts.warmups.min(5),
+        iters: opts.iters.min(20),
+        retest_on_jitter: false,
+        max_jitter_pct: opts.max_jitter_pct,
+        max_retests: 0,
+    };
+    let sample = measure_graph_or_eager(backend, &stream, &t0_opts, || {
+        backend.memcpy_d2d_async(&dst, &src, 64, &stream)
+    })?;
+    Ok(sample.median_us.max(0.0))
 }
 
 fn make_entry(
     op: &str,
     shape_name: String,
     regime: &str,
-    med_us: f64,
-    host_gap: f64,
+    bw_anchor: &str,
+    sample: TimingSample,
     bytes: f64,
     flops: f64,
-    beta_peak_gbs: f64,
+    beta_ro_gbs: f64,
+    beta_rw_gbs: f64,
+    t0_us: f64,
     f_peak_tflops: f64,
+    is_cpu: bool,
+    max_jitter_pct: f64,
 ) -> Gate3Entry {
+    let med_us = sample.median_us;
     let t_s = (med_us * 1e-6).max(1e-12);
     let bw_gbs = bytes / t_s / 1e9;
     let tflops = flops / t_s / 1e12;
-    let mbu = if beta_peak_gbs > 0.0 {
-        (bw_gbs / beta_peak_gbs).min(1.0)
+    let anchor_gbs = if bw_anchor == "rw" && beta_rw_gbs > 0.0 {
+        beta_rw_gbs
+    } else {
+        beta_ro_gbs
+    };
+    let mbu = if anchor_gbs > 0.0 {
+        bw_gbs / anchor_gbs
     } else {
         0.0
     };
     let mfu = if f_peak_tflops > 0.0 {
-        (tflops / f_peak_tflops).min(1.0)
+        tflops / f_peak_tflops
     } else {
         0.0
     };
+
+    let t_mem_us = if anchor_gbs > 0.0 {
+        (bytes / (anchor_gbs * 1e9)) * 1e6
+    } else {
+        0.0
+    };
+    let t_comp_us = if f_peak_tflops > 0.0 && flops > 0.0 {
+        (flops / (f_peak_tflops * 1e12)) * 1e6
+    } else {
+        0.0
+    };
+    let floor_us = t0_us.max(t_mem_us).max(t_comp_us);
+    let roofline_eff = if med_us > 0.0 { floor_us / med_us } else { 0.0 };
+
+    let bound_by = if mbu > 1.0 && t_mem_us >= t_comp_us && t_mem_us >= t0_us {
+        "l2_resident"
+    } else if t0_us >= t_mem_us && t0_us >= t_comp_us {
+        "launch_bound"
+    } else if t_comp_us >= t_mem_us {
+        "compute_bound"
+    } else {
+        "memory_bound"
+    };
+
+    let status = if !is_cpu && sample.jitter_pct > max_jitter_pct {
+        "NOISY"
+    } else if bound_by == "l2_resident" {
+        "L2_RESIDENT"
+    } else {
+        "MEASURED"
+    };
+
     Gate3Entry {
         op: op.into(),
         shape_name,
         regime: regime.into(),
-        status: "MEASURED".into(),
+        status: status.into(),
+        bound_by: bound_by.into(),
+        bw_anchor: bw_anchor.into(),
         median_us: med_us,
-        host_gap_ratio: host_gap,
+        floor_us,
+        roofline_eff,
+        host_gap_ratio: sample.host_gap_ratio,
+        jitter_pct: sample.jitter_pct,
+        retests: sample.retests,
         bw_gbs,
         tflops,
         mbu,
@@ -151,9 +361,8 @@ fn time_gemm_shape(
     n: i64,
     k: i64,
     is_fp8: bool,
-    warmups: usize,
-    iters: usize,
-) -> Result<(f64, f64)> {
+    opts: &TimingOpts,
+) -> Result<TimingSample> {
     let fix = GemmNtFixture::generate(m, n, k, is_fp8, 777 + (m as u64));
     let stream = backend.stream_create()?;
     let a_buf = backend.malloc(fix.a_bytes.len())?;
@@ -208,7 +417,7 @@ fn time_gemm_shape(
     backend.check(unsafe { ws_fn(&ta, b_arg, &td, &mut ws_bytes) }, "gemm_nt_workspace")?;
     let ws = backend.malloc(ws_bytes)?;
 
-    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+    measure_graph_or_eager(backend, &stream, opts, || {
         backend.check(
             unsafe { run_fn(&ta, b_arg, &mut td, ws.ptr, ws.bytes, stream.ptr) },
             "gemm_nt",
@@ -220,9 +429,8 @@ fn time_moe_shape(
     backend: &LoadedBackend,
     shape: &OpA2Shape,
     dtype_name: &str,
-    warmups: usize,
-    iters: usize,
-) -> Result<(f64, f64)> {
+    opts: &TimingOpts,
+) -> Result<TimingSample> {
     let stream = backend.stream_create()?;
     let ws_fn = backend.vt().moe_grouped_gemm_workspace.unwrap();
     let run_fn = backend.vt().moe_grouped_gemm.unwrap();
@@ -274,7 +482,7 @@ fn time_moe_shape(
         )?;
         let ws = backend.malloc(ws_bytes)?;
 
-        return measure_graph_or_eager(backend, &stream, warmups, iters, || {
+        return measure_graph_or_eager(backend, &stream, opts, || {
             backend.check(
                 unsafe { run_fn(&tx, &tw1, &tw2, &toff, &mut tout, 10.0, ws.ptr, ws.bytes, stream.ptr) },
                 "moe_grouped_gemm",
@@ -372,7 +580,7 @@ fn time_moe_shape(
     )?;
     let ws = backend.malloc(ws_bytes)?;
 
-    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+    measure_graph_or_eager(backend, &stream, opts, || {
         backend.check(
             unsafe { run_fn(&tx, w1_arg, w2_arg, &toff, &mut tout, 10.0, ws.ptr, ws.bytes, stream.ptr) },
             "moe_grouped_gemm",
@@ -384,9 +592,8 @@ fn time_mla_shape(
     backend: &LoadedBackend,
     spec: &SpecConfig,
     shape: &OpA3Shape,
-    warmups: usize,
-    iters: usize,
-) -> Result<(f64, f64)> {
+    opts: &TimingOpts,
+) -> Result<TimingSample> {
     let total_q = shape.batch * shape.seq_q;
     let skv = shape.seq_kv;
     let hq = shape.n_heads;
@@ -474,7 +681,7 @@ fn time_mla_shape(
     backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "mla_workspace")?;
     let ws = backend.malloc(ws_bytes)?;
 
-    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+    measure_graph_or_eager(backend, &stream, opts, || {
         backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "mla")
     })
 }
@@ -482,9 +689,8 @@ fn time_mla_shape(
 fn time_indexer_shape(
     backend: &LoadedBackend,
     shape: &OpA4Shape,
-    warmups: usize,
-    iters: usize,
-) -> Result<(f64, f64)> {
+    opts: &TimingOpts,
+) -> Result<TimingSample> {
     let (sq, skv, nh, hd, topk) = (
         shape.seq_q,
         shape.seq_kv,
@@ -541,7 +747,7 @@ fn time_indexer_shape(
     backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "indexer_topk_workspace")?;
     let ws = backend.malloc(ws_bytes)?;
 
-    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+    measure_graph_or_eager(backend, &stream, opts, || {
         backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "indexer_topk")
     })
 }
@@ -554,9 +760,8 @@ fn time_rmsnorm_shape(
     group_size: i32,
     do_quant: bool,
     has_residual: bool,
-    warmups: usize,
-    iters: usize,
-) -> Result<(f64, f64)> {
+    opts: &TimingOpts,
+) -> Result<TimingSample> {
     let fix = RmsNormFixture::generate(
         m,
         d,
@@ -635,7 +840,7 @@ fn time_rmsnorm_shape(
     backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "rmsnorm_quant_workspace")?;
     let ws = backend.malloc(ws_bytes)?;
 
-    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+    measure_graph_or_eager(backend, &stream, opts, || {
         backend.check(
             unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) },
             "rmsnorm_quant",
@@ -647,9 +852,8 @@ fn time_kv_norm_shape(
     backend: &LoadedBackend,
     spec: &SpecConfig,
     shape: &OpB2Shape,
-    warmups: usize,
-    iters: usize,
-) -> Result<(f64, f64)> {
+    opts: &TimingOpts,
+) -> Result<TimingSample> {
     let (n, d, rd) = (shape.n, shape.d, shape.rope_dim);
     let mut rng = Rng::new(1202 + (n as u64));
     let kvb = vec_to_bf16_bytes(&(0..(n * d) as usize).map(|_| rng.next_f32(-1.0, 1.0)).collect::<Vec<_>>());
@@ -712,7 +916,7 @@ fn time_kv_norm_shape(
     backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "kv_norm_rope_write_workspace")?;
     let ws = backend.malloc(ws_bytes)?;
 
-    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+    measure_graph_or_eager(backend, &stream, opts, || {
         backend.check(
             unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) },
             "kv_norm_rope_write",
@@ -723,9 +927,8 @@ fn time_kv_norm_shape(
 fn time_router_shape(
     backend: &LoadedBackend,
     shape: &OpB3Shape,
-    warmups: usize,
-    iters: usize,
-) -> Result<(f64, f64)> {
+    opts: &TimingOpts,
+) -> Result<TimingSample> {
     let (t, e, h, k) = (shape.tokens, shape.num_experts, shape.hidden, shape.num_topk);
     let mut rng = Rng::new(1303 + (t as u64));
     let xb = vec_to_bf16_bytes(&(0..(t * h) as usize).map(|_| rng.next_f32(-0.5, 0.5)).collect::<Vec<_>>());
@@ -767,7 +970,7 @@ fn time_router_shape(
     backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "moe_router_gate_workspace")?;
     let ws = backend.malloc(ws_bytes)?;
 
-    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+    measure_graph_or_eager(backend, &stream, opts, || {
         backend.check(
             unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) },
             "moe_router_gate",
@@ -779,9 +982,8 @@ fn time_mhc_shape(
     backend: &LoadedBackend,
     spec: &SpecConfig,
     shape: &OpB4Shape,
-    warmups: usize,
-    iters: usize,
-) -> Result<(f64, f64)> {
+    opts: &TimingOpts,
+) -> Result<TimingSample> {
     let (n, h) = (shape.tokens, shape.hidden);
     let mut rng = Rng::new(1404 + (n as u64));
     let trb = vec_to_bf16_bytes(&(0..(n * 4 * h) as usize).map(|_| rng.next_f32(-0.5, 0.5)).collect::<Vec<_>>());
@@ -846,7 +1048,7 @@ fn time_mhc_shape(
     backend.check(unsafe { pre_ws(&pre_args, &mut ws_bytes) }, "mhc_pre_mix_workspace")?;
     let ws = backend.malloc(ws_bytes)?;
 
-    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+    measure_graph_or_eager(backend, &stream, opts, || {
         backend.check(
             unsafe { pre_fn(&pre_args, ws.ptr, ws.bytes, stream.ptr) },
             "mhc_pre_mix",
@@ -861,9 +1063,8 @@ fn time_mhc_shape(
 fn time_sampling_shape(
     backend: &LoadedBackend,
     shape: &OpB5Shape,
-    warmups: usize,
-    iters: usize,
-) -> Result<(f64, f64)> {
+    opts: &TimingOpts,
+) -> Result<TimingSample> {
     let (b, v) = (shape.batch, shape.vocab);
     let mut rng = Rng::new(1505 + (b as u64));
     let lb = vec_to_bf16_bytes(&(0..(b * v) as usize).map(|_| rng.next_f32(-4.0, 4.0)).collect::<Vec<_>>());
@@ -898,7 +1099,7 @@ fn time_sampling_shape(
     backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "sampling_top2_workspace")?;
     let ws = backend.malloc(ws_bytes)?;
 
-    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+    measure_graph_or_eager(backend, &stream, opts, || {
         backend.check(
             unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) },
             "sampling_top2",
@@ -909,9 +1110,8 @@ fn time_sampling_shape(
 fn time_engram_shape(
     backend: &LoadedBackend,
     shape: &OpC1Shape,
-    warmups: usize,
-    iters: usize,
-) -> Result<(f64, f64)> {
+    opts: &TimingOpts,
+) -> Result<TimingSample> {
     let (tok, hc, h) = (shape.tokens, shape.hc_mult, shape.hidden);
     let mut rng = Rng::new(1601 + (tok as u64));
     let xb = u16_slice_to_bytes(&(0..(tok * hc * h) as usize).map(|_| rng.next_bf16(-1.0, 1.0)).collect::<Vec<_>>());
@@ -944,7 +1144,7 @@ fn time_engram_shape(
     let mut ws_bytes = 0usize;
     backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "engram_gate_workspace")?;
     let ws = backend.malloc(ws_bytes)?;
-    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+    measure_graph_or_eager(backend, &stream, opts, || {
         backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "engram_gate")
     })
 }
@@ -952,9 +1152,8 @@ fn time_engram_shape(
 fn time_draft_conf_shape(
     backend: &LoadedBackend,
     shape: &OpC2Shape,
-    warmups: usize,
-    iters: usize,
-) -> Result<(f64, f64)> {
+    opts: &TimingOpts,
+) -> Result<TimingSample> {
     let (rows, ne, mr) = (shape.rows, shape.n_embed, shape.markov_rank);
     let mut rng = Rng::new(1701 + (rows as u64));
     let x0b = u16_slice_to_bytes(&(0..(rows * ne) as usize).map(|_| rng.next_bf16(-0.5, 0.5)).collect::<Vec<_>>());
@@ -995,7 +1194,7 @@ fn time_draft_conf_shape(
     let mut ws_bytes = 0usize;
     backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "draft_confidence_workspace")?;
     let ws = backend.malloc(ws_bytes)?;
-    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+    measure_graph_or_eager(backend, &stream, opts, || {
         backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "draft_confidence")
     })
 }
@@ -1003,9 +1202,8 @@ fn time_draft_conf_shape(
 fn time_vision_shape(
     backend: &LoadedBackend,
     shape: &OpC3Shape,
-    warmups: usize,
-    iters: usize,
-) -> Result<(f64, f64)> {
+    opts: &TimingOpts,
+) -> Result<TimingSample> {
     let total = shape.batch * shape.patches_per_image;
     let (nh, hd) = (shape.n_heads, shape.head_dim);
     let mut rng = Rng::new(1801 + (total as u64));
@@ -1045,7 +1243,7 @@ fn time_vision_shape(
     let mut ws_bytes = 0usize;
     backend.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "vision_attn_varlen_workspace")?;
     let ws = backend.malloc(ws_bytes)?;
-    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+    measure_graph_or_eager(backend, &stream, opts, || {
         backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "vision_attn_varlen")
     })
 }
@@ -1053,9 +1251,8 @@ fn time_vision_shape(
 fn time_adaln_shape(
     backend: &LoadedBackend,
     shape: &OpC4Shape,
-    warmups: usize,
-    iters: usize,
-) -> Result<(f64, f64)> {
+    opts: &TimingOpts,
+) -> Result<TimingSample> {
     let (rows, h, nm) = (shape.rows, shape.hidden, shape.num_mod_rows);
     let mut rng = Rng::new(1901 + (rows as u64));
     let xb = u16_slice_to_bytes(&(0..(rows * h) as usize).map(|_| rng.next_bf16(-1.0, 1.0)).collect::<Vec<_>>());
@@ -1090,7 +1287,7 @@ fn time_adaln_shape(
     let mut ws_b = 0usize;
     backend.check(unsafe { ws_fn(&args, &mut ws_b) }, "adaln_modulate_workspace")?;
     let ws = backend.malloc(ws_b)?;
-    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+    measure_graph_or_eager(backend, &stream, opts, || {
         backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "adaln_modulate")
     })
 }
@@ -1098,9 +1295,8 @@ fn time_adaln_shape(
 fn time_qknorm_rope_3d_shape(
     backend: &LoadedBackend,
     shape: &OpC5Shape,
-    warmups: usize,
-    iters: usize,
-) -> Result<(f64, f64)> {
+    opts: &TimingOpts,
+) -> Result<TimingSample> {
     let (tok, hq, hk, hd, rd) = (shape.tokens, shape.n_heads_q, shape.n_heads_kv, shape.head_dim, shape.rot_dim);
     let mut rng = Rng::new(2001 + (tok as u64));
     let qb = u16_slice_to_bytes(&(0..(tok * hq * hd) as usize).map(|_| rng.next_bf16(-1.0, 1.0)).collect::<Vec<_>>());
@@ -1140,7 +1336,7 @@ fn time_qknorm_rope_3d_shape(
     let mut ws_b = 0usize;
     backend.check(unsafe { ws_fn(&args, &mut ws_b) }, "qknorm_rope_3d_workspace")?;
     let ws = backend.malloc(ws_b)?;
-    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+    measure_graph_or_eager(backend, &stream, opts, || {
         backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "qknorm_rope_3d")
     })
 }
@@ -1148,9 +1344,8 @@ fn time_qknorm_rope_3d_shape(
 fn time_dit_attn_shape(
     backend: &LoadedBackend,
     shape: &OpC6Shape,
-    warmups: usize,
-    iters: usize,
-) -> Result<(f64, f64)> {
+    opts: &TimingOpts,
+) -> Result<TimingSample> {
     let total = shape.batch * shape.seq_len;
     let (hq, hkv, hd) = (shape.n_heads_q, shape.n_heads_kv, shape.head_dim);
     let mut rng = Rng::new(2101 + (total as u64));
@@ -1200,9 +1395,12 @@ fn time_dit_attn_shape(
     let mut ws_b = 0usize;
     backend.check(unsafe { ws_fn(&args, &mut ws_b) }, "dit_attn_varlen_workspace")?;
     let ws = backend.malloc(ws_b)?;
-    let eff_iters = if total >= 16384 { iters.min(20) } else { iters };
-    let eff_warm = if total >= 16384 { warmups.min(5) } else { warmups };
-    measure_graph_or_eager(backend, &stream, eff_warm, eff_iters, || {
+    let eff_opts = TimingOpts {
+        warmups: if total >= 16384 { opts.warmups.min(5) } else { opts.warmups },
+        iters: if total >= 16384 { opts.iters.min(20) } else { opts.iters },
+        ..*opts
+    };
+    measure_graph_or_eager(backend, &stream, &eff_opts, || {
         backend.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "dit_attn_varlen")
     })
 }
@@ -1210,9 +1408,8 @@ fn time_dit_attn_shape(
 fn time_ulysses_pack_shape(
     backend: &LoadedBackend,
     shape: &OpC7Shape,
-    warmups: usize,
-    iters: usize,
-) -> Result<(f64, f64)> {
+    opts: &TimingOpts,
+) -> Result<TimingSample> {
     let (rows, nh, hd, ws_sp) = (shape.local_rows, shape.n_heads, shape.head_dim, shape.world_size);
     let hl = nh / (ws_sp as i64);
     let mut rng = Rng::new(2201 + (rows as u64));
@@ -1232,7 +1429,7 @@ fn time_ulysses_pack_shape(
     let mut tpack = HgTensor::row_major_2d(pack_buf.ptr, ws_sp as i64, rows * hl * 3 * hd, HG_BF16);
     let args = HgUlyssesPackQkvArgs { q: &tq, k: &tk, v: &tv, packed_out: &mut tpack, world_size: ws_sp };
     let run_fn = backend.vt().ulysses_pack_qkv.unwrap();
-    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+    measure_graph_or_eager(backend, &stream, opts, || {
         backend.check(unsafe { run_fn(&args, ptr::null_mut(), 0, stream.ptr) }, "ulysses_pack_qkv")
     })
 }
@@ -1240,9 +1437,8 @@ fn time_ulysses_pack_shape(
 fn time_swiglu_quant_shape(
     backend: &LoadedBackend,
     shape: &OpC8Shape,
-    warmups: usize,
-    iters: usize,
-) -> Result<(f64, f64)> {
+    opts: &TimingOpts,
+) -> Result<TimingSample> {
     let (rows, ffn) = (shape.rows, shape.ffn_dim);
     let mut rng = Rng::new(2301 + (rows as u64));
     let gub = u16_slice_to_bytes(&(0..(rows * 2 * ffn) as usize).map(|_| rng.next_bf16(-1.5, 1.5)).collect::<Vec<_>>());
@@ -1265,7 +1461,7 @@ fn time_swiglu_quant_shape(
         group_size: 32, swizzle_32_4_4: if shape.swizzle_32_4_4 { 1 } else { 0 },
     };
     let run_fn = backend.vt().swiglu_quant.unwrap();
-    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+    measure_graph_or_eager(backend, &stream, opts, || {
         backend.check(unsafe { run_fn(&args, ptr::null_mut(), 0, stream.ptr) }, "swiglu_quant")
     })
 }
@@ -1273,9 +1469,8 @@ fn time_swiglu_quant_shape(
 fn time_temporal_groupnorm_shape(
     backend: &LoadedBackend,
     shape: &OpC9Shape,
-    warmups: usize,
-    iters: usize,
-) -> Result<(f64, f64)> {
+    opts: &TimingOpts,
+) -> Result<TimingSample> {
     let (t, c, s) = (shape.frames, shape.channels, shape.spatial);
     let mut rng = Rng::new(2401 + (t as u64));
     let n = (t * c * s) as usize;
@@ -1307,7 +1502,7 @@ fn time_temporal_groupnorm_shape(
         do_silu: if shape.do_silu { 1 } else { 0 },
     };
     let run_fn = backend.vt().temporal_groupnorm_silu.unwrap();
-    measure_graph_or_eager(backend, &stream, warmups, iters, || {
+    measure_graph_or_eager(backend, &stream, opts, || {
         backend.check(unsafe { run_fn(&args, ptr::null_mut(), 0, stream.ptr) }, "temporal_groupnorm_silu")
     })
 }
@@ -1316,20 +1511,54 @@ pub fn run_gate3(
     backend: &LoadedBackend,
     spec: &SpecConfig,
     ops: &[OpId],
-    all_shapes: bool,
+    cfg: &Gate3Config,
 ) -> Result<Gate3Report> {
     let is_cpu = backend.caps.is_reference_cpu != 0;
-    let warmups = if is_cpu { 2 } else { spec.gates.system.warmups };
-    let iters = if is_cpu { 5 } else { spec.gates.system.measure_iters };
+    let opts = TimingOpts {
+        warmups: if is_cpu { 2 } else { spec.gates.system.warmups },
+        iters: if is_cpu { 5 } else { spec.gates.system.measure_iters },
+        retest_on_jitter: cfg.retest_on_jitter,
+        max_jitter_pct: cfg.max_jitter_pct,
+        max_retests: cfg.max_retests,
+    };
 
-    // 1. Empirical beta_peak from RT-04 (median of 3 runs)
+    // 0. Device idle precheck via RT-01 rt_mem_info (before allocating benchmark buffers)
+    let mut precheck_used_mb = None;
+    let mut precheck_total_mb = None;
+    let mut device_occupied_warning = false;
+    if !is_cpu && backend.vt().rt_mem_info.is_some() {
+        if let Ok((free_b, total_b)) = backend.mem_info() {
+            let used_mb = total_b.saturating_sub(free_b) as f64 / (1024.0 * 1024.0);
+            let total_mb = total_b as f64 / (1024.0 * 1024.0);
+            precheck_used_mb = Some(used_mb);
+            precheck_total_mb = Some(total_mb);
+            if used_mb > cfg.occupied_warn_mb {
+                device_occupied_warning = true;
+                eprintln!(
+                    "[hg-verify] WARNING: device {} reports {:.1} MiB / {:.1} MiB used before Gate 3 (threshold {:.1} MiB)",
+                    backend.device_id, used_mb, total_mb, cfg.occupied_warn_mb
+                );
+                if !cfg.allow_occupied {
+                    bail!(
+                        "device {} is occupied ({:.1} MiB used > {:.1} MiB threshold); pass without --strict-idle to override",
+                        backend.device_id,
+                        used_mb,
+                        cfg.occupied_warn_mb
+                    );
+                }
+            }
+        }
+    }
+
+    let probe_bytes = if is_cpu {
+        32 * 1024 * 1024
+    } else {
+        spec.gates.roofline.hbm_probe_bytes
+    };
+
+    // 1. Empirical Read-Only beta_peak from RT-04 (median of 3 runs)
     let mut beta_peak_gbs = 1.0f64;
     if let Some(probe) = backend.vt().rt_probe_hbm_read_bw {
-        let probe_bytes = if is_cpu {
-            32 * 1024 * 1024
-        } else {
-            spec.gates.roofline.hbm_probe_bytes
-        };
         let mut samples = Vec::new();
         for _ in 0..3 {
             let mut gbs = 0.0f64;
@@ -1341,6 +1570,15 @@ pub fn run_gate3(
         }
         beta_peak_gbs = median_f64(&mut samples).max(1e-6);
     }
+
+    // 1b. Empirical Read-Write streaming bandwidth via RT-02 D2D copy (zero ABI change)
+    let beta_rw_peak_gbs = {
+        let rw = measure_rw_hbm_bw(backend, probe_bytes).unwrap_or(0.0);
+        if rw > 0.0 { rw } else { beta_peak_gbs }
+    };
+
+    // 1c. Empirical minimal dispatch / Graph-Replay launch floor t0_us (zero ABI change)
+    let launch_floor_t0_us = measure_launch_floor_t0(backend, &opts).unwrap_or(0.0);
 
     // 2. Empirical B_comm from RT-05
     let mut b_comm_uni = None;
@@ -1364,19 +1602,43 @@ pub fn run_gate3(
     if backend.vt().gemm_nt.is_some() && ops.contains(&OpId::OpA1) {
         let (pm, pn, pk) = if is_cpu { (32, 1280, 5120) } else { (8192, 5120, 5120) };
         let flops = 2.0 * (pm as f64) * (pn as f64) * (pk as f64);
-        let (t_bf16_us, _) = time_gemm_shape(backend, pm, pn, pk, false, warmups, iters)?;
-        f_peak_bf16 = flops / (t_bf16_us * 1e-6) / 1e12;
+        let t_bf16 = time_gemm_shape(backend, pm, pn, pk, false, &opts)?;
+        f_peak_bf16 = flops / (t_bf16.median_us * 1e-6) / 1e12;
         if (backend.caps.supported_quants & HG_QUANT_FP8_UE8M0_32X32) != 0 {
-            let (t_fp8_us, _) = time_gemm_shape(backend, pm, pn, pk, true, warmups, iters)?;
-            f_peak_fp8 = flops / (t_fp8_us * 1e-6) / 1e12;
+            let t_fp8 = time_gemm_shape(backend, pm, pn, pk, true, &opts)?;
+            f_peak_fp8 = flops / (t_fp8.median_us * 1e-6) / 1e12;
         }
     }
 
     let mut entries = Vec::new();
+    let mut push_entry = |op: &str,
+                          shape_name: String,
+                          regime: &str,
+                          bw_anchor: &str,
+                          sample: TimingSample,
+                          bytes: f64,
+                          flops: f64,
+                          f_denom: f64| {
+        entries.push(make_entry(
+            op,
+            shape_name,
+            regime,
+            bw_anchor,
+            sample,
+            bytes,
+            flops,
+            beta_peak_gbs,
+            beta_rw_peak_gbs,
+            launch_floor_t0_us,
+            f_denom,
+            is_cpu,
+            cfg.max_jitter_pct,
+        ));
+    };
 
     if ops.contains(&OpId::OpA1) && backend.vt().gemm_nt.is_some() {
         for shape in &spec.op_a1 {
-            if is_cpu && !all_shapes && shape.profile != "parity" {
+            if is_cpu && !cfg.all_shapes && shape.profile != "parity" {
                 continue;
             }
             for dt in &shape.dtypes {
@@ -1384,8 +1646,7 @@ pub fn run_gate3(
                 if is_fp8 && (backend.caps.supported_quants & HG_QUANT_FP8_UE8M0_32X32) == 0 {
                     continue;
                 }
-                let (med_us, host_gap) =
-                    time_gemm_shape(backend, shape.m, shape.n, shape.k, is_fp8, warmups, iters)?;
+                let sample = time_gemm_shape(backend, shape.m, shape.n, shape.k, is_fp8, &opts)?;
                 let flops = 2.0 * (shape.m as f64) * (shape.n as f64) * (shape.k as f64);
                 let elem_ab = if is_fp8 { 1.0 } else { 2.0 };
                 let sf_bytes = if is_fp8 {
@@ -1398,17 +1659,7 @@ pub fn run_gate3(
                     + (shape.m * shape.n) as f64 * 2.0
                     + sf_bytes;
                 let f_denom = if is_fp8 { f_peak_fp8 } else { f_peak_bf16 };
-                entries.push(make_entry(
-                    "OP-A1",
-                    format!("{}_{}", shape.name, dt),
-                    &shape.regime,
-                    med_us,
-                    host_gap,
-                    bytes,
-                    flops,
-                    beta_peak_gbs,
-                    f_denom,
-                ));
+                push_entry("OP-A1", format!("{}_{}", shape.name, dt), &shape.regime, "ro", sample, bytes, flops, f_denom);
             }
         }
     }
@@ -1427,7 +1678,7 @@ pub fn run_gate3(
                 {
                     continue;
                 }
-                let (med_us, host_gap) = time_moe_shape(backend, shape, &d_lower, warmups, iters)?;
+                let sample = time_moe_shape(backend, shape, &d_lower, &opts)?;
                 let flops = 6.0
                     * (shape.total_tokens as f64)
                     * (shape.hidden as f64)
@@ -1441,24 +1692,14 @@ pub fn run_gate3(
                 let bytes = (shape.total_tokens as f64) * (shape.hidden as f64) * io_bytes_per_tok
                     + active_experts
                         * (3.0 * (shape.intermediate as f64) * (shape.hidden as f64) * w_bytes_per_elem);
-                entries.push(make_entry(
-                    "OP-A2",
-                    format!("{}_{}", shape.name, d_lower),
-                    &shape.regime,
-                    med_us,
-                    host_gap,
-                    bytes,
-                    flops,
-                    beta_peak_gbs,
-                    f_denom,
-                ));
+                push_entry("OP-A2", format!("{}_{}", shape.name, d_lower), &shape.regime, "ro", sample, bytes, flops, f_denom);
             }
         }
     }
 
     if !is_cpu && ops.contains(&OpId::OpA3) && backend.vt().mla_prefill.is_some() {
         for shape in &spec.op_a3 {
-            let (med_us, host_gap) = time_mla_shape(backend, spec, shape, warmups, iters)?;
+            let sample = time_mla_shape(backend, spec, shape, &opts)?;
             let total_q = shape.batch * shape.seq_q;
             let flops = 4.0
                 * (total_q as f64)
@@ -1467,23 +1708,13 @@ pub fn run_gate3(
                 * (shape.head_dim as f64);
             let bytes = ((total_q * shape.n_heads * shape.head_dim * 4)
                 + (total_q * shape.topk * shape.head_dim * 2)) as f64;
-            entries.push(make_entry(
-                "OP-A3",
-                shape.name.clone(),
-                &shape.regime,
-                med_us,
-                host_gap,
-                bytes,
-                flops,
-                beta_peak_gbs,
-                f_peak_bf16,
-            ));
+            push_entry("OP-A3", shape.name.clone(), &shape.regime, "ro", sample, bytes, flops, f_peak_bf16);
         }
     }
 
     if !is_cpu && ops.contains(&OpId::OpA4) && backend.vt().indexer_topk.is_some() {
         for shape in &spec.op_a4 {
-            let (med_us, host_gap) = time_indexer_shape(backend, shape, warmups, iters)?;
+            let sample = time_indexer_shape(backend, shape, &opts)?;
             let flops = 2.0
                 * (shape.seq_q as f64)
                 * (shape.seq_kv as f64)
@@ -1493,26 +1724,16 @@ pub fn run_gate3(
                 + (shape.seq_kv * shape.head_dim * 2)
                 + (shape.seq_q * shape.seq_kv * 2)
                 + (shape.seq_q * shape.topk * 4)) as f64;
-            entries.push(make_entry(
-                "OP-A4",
-                shape.name.clone(),
-                &shape.regime,
-                med_us,
-                host_gap,
-                bytes,
-                flops,
-                beta_peak_gbs,
-                f_peak_bf16,
-            ));
+            push_entry("OP-A4", shape.name.clone(), &shape.regime, "ro", sample, bytes, flops, f_peak_bf16);
         }
     }
 
     if ops.contains(&OpId::OpB1) && backend.vt().rmsnorm_quant.is_some() {
         for shape in &spec.op_b1 {
-            if is_cpu && !all_shapes && shape.profile != "parity" {
+            if is_cpu && !cfg.all_shapes && shape.profile != "parity" {
                 continue;
             }
-            let (med_us, host_gap) = time_rmsnorm_shape(
+            let sample = time_rmsnorm_shape(
                 backend,
                 spec,
                 shape.m,
@@ -1520,8 +1741,7 @@ pub fn run_gate3(
                 shape.group_size,
                 shape.do_quant,
                 shape.has_residual,
-                warmups,
-                iters,
+                &opts,
             )?;
             let mut bytes = (shape.m * shape.d * 2) as f64;
             if shape.has_residual {
@@ -1535,138 +1755,68 @@ pub fn run_gate3(
                 bytes += (shape.m * shape.d * 2) as f64;
             }
             bytes += (shape.d * 2) as f64;
-            entries.push(make_entry(
-                "OP-B1",
-                shape.name.clone(),
-                &shape.regime,
-                med_us,
-                host_gap,
-                bytes,
-                0.0,
-                beta_peak_gbs,
-                0.0,
-            ));
+            push_entry("OP-B1", shape.name.clone(), &shape.regime, "rw", sample, bytes, 0.0, 0.0);
         }
     }
 
     if !is_cpu && ops.contains(&OpId::OpB2) && backend.vt().kv_norm_rope_write.is_some() {
         for shape in &spec.op_b2 {
-            let (med_us, host_gap) = time_kv_norm_shape(backend, spec, shape, warmups, iters)?;
+            let sample = time_kv_norm_shape(backend, spec, shape, &opts)?;
             let bytes = ((shape.n * shape.d * 4) + (shape.n * 528) + (shape.d * 2)) as f64;
-            entries.push(make_entry(
-                "OP-B2",
-                shape.name.clone(),
-                &shape.regime,
-                med_us,
-                host_gap,
-                bytes,
-                0.0,
-                beta_peak_gbs,
-                0.0,
-            ));
+            push_entry("OP-B2", shape.name.clone(), &shape.regime, "rw", sample, bytes, 0.0, 0.0);
         }
     }
 
     if !is_cpu && ops.contains(&OpId::OpB3) && backend.vt().moe_router_gate.is_some() {
         for shape in &spec.op_b3 {
-            let (med_us, host_gap) = time_router_shape(backend, shape, warmups, iters)?;
+            let sample = time_router_shape(backend, shape, &opts)?;
             let flops = 2.0 * (shape.tokens as f64) * (shape.num_experts as f64) * (shape.hidden as f64);
             let bytes = ((shape.tokens * shape.hidden * 2)
                 + (shape.num_experts * shape.hidden * 2)
                 + (shape.tokens * (shape.num_topk as i64) * 8)) as f64;
-            entries.push(make_entry(
-                "OP-B3",
-                shape.name.clone(),
-                &shape.regime,
-                med_us,
-                host_gap,
-                bytes,
-                flops,
-                beta_peak_gbs,
-                f_peak_bf16,
-            ));
+            push_entry("OP-B3", shape.name.clone(), &shape.regime, "ro", sample, bytes, flops, f_peak_bf16);
         }
     }
 
     if !is_cpu && ops.contains(&OpId::OpB4) && backend.vt().mhc_pre_mix.is_some() {
         for shape in &spec.op_b4 {
-            let (med_us, host_gap) = time_mhc_shape(backend, spec, shape, warmups, iters)?;
+            let sample = time_mhc_shape(backend, spec, shape, &opts)?;
             // Pre reads x_trunk (4*H*2) + writes out_mixed (H*2); post reads x_trunk (4*H*2) + layer_out (H*2) + writes out_trunk (4*H*2)
             let bytes = (shape.tokens * shape.hidden * 28) as f64;
-            entries.push(make_entry(
-                "OP-B4",
-                shape.name.clone(),
-                &shape.regime,
-                med_us,
-                host_gap,
-                bytes,
-                0.0,
-                beta_peak_gbs,
-                0.0,
-            ));
+            push_entry("OP-B4", shape.name.clone(), &shape.regime, "rw", sample, bytes, 0.0, 0.0);
         }
     }
 
     if !is_cpu && ops.contains(&OpId::OpB5) && backend.vt().sampling_top2.is_some() {
         for shape in &spec.op_b5 {
-            let (med_us, host_gap) = time_sampling_shape(backend, shape, warmups, iters)?;
+            let sample = time_sampling_shape(backend, shape, &opts)?;
             let bytes = (shape.batch * shape.vocab * 2) as f64;
-            entries.push(make_entry(
-                "OP-B5",
-                shape.name.clone(),
-                &shape.regime,
-                med_us,
-                host_gap,
-                bytes,
-                0.0,
-                beta_peak_gbs,
-                0.0,
-            ));
+            push_entry("OP-B5", shape.name.clone(), &shape.regime, "ro", sample, bytes, 0.0, 0.0);
         }
     }
 
     if !is_cpu && ops.contains(&OpId::OpC1) && backend.vt().engram_gate.is_some() {
         for shape in &spec.op_c1 {
-            let (med_us, host_gap) = time_engram_shape(backend, shape, warmups, iters)?;
+            let sample = time_engram_shape(backend, shape, &opts)?;
             let bytes = (shape.tokens * (3 * shape.hc_mult + 1) * shape.hidden * 2) as f64
                 + (shape.hc_mult * shape.hidden * 4) as f64;
-            entries.push(make_entry(
-                "OP-C1",
-                shape.name.clone(),
-                &shape.regime,
-                med_us,
-                host_gap,
-                bytes,
-                0.0,
-                beta_peak_gbs,
-                0.0,
-            ));
+            push_entry("OP-C1", shape.name.clone(), &shape.regime, "rw", sample, bytes, 0.0, 0.0);
         }
     }
 
     if !is_cpu && ops.contains(&OpId::OpC2) && backend.vt().draft_confidence.is_some() {
         for shape in &spec.op_c2 {
-            let (med_us, host_gap) = time_draft_conf_shape(backend, shape, warmups, iters)?;
+            let sample = time_draft_conf_shape(backend, shape, &opts)?;
             let cols = shape.n_embed + if shape.has_markov_emb { shape.markov_rank } else { 0 };
             let bytes = ((shape.rows * cols + cols) * 2 + shape.rows * 4) as f64;
             let flops = (2 * shape.rows * cols) as f64;
-            entries.push(make_entry(
-                "OP-C2",
-                shape.name.clone(),
-                &shape.regime,
-                med_us,
-                host_gap,
-                bytes,
-                flops,
-                beta_peak_gbs,
-                f_peak_bf16,
-            ));
+            push_entry("OP-C2", shape.name.clone(), &shape.regime, "ro", sample, bytes, flops, f_peak_bf16);
         }
     }
 
     if !is_cpu && ops.contains(&OpId::OpC3) && backend.vt().vision_attn_varlen.is_some() {
         for shape in &spec.op_c3 {
-            let (med_us, host_gap) = time_vision_shape(backend, shape, warmups, iters)?;
+            let sample = time_vision_shape(backend, shape, &opts)?;
             let total = shape.batch * shape.patches_per_image;
             let bytes = (total * shape.n_heads * shape.head_dim * 8) as f64;
             let flops = 4.0
@@ -1674,44 +1824,30 @@ pub fn run_gate3(
                 * (shape.n_heads as f64)
                 * ((shape.patches_per_image * shape.patches_per_image) as f64)
                 * (shape.head_dim as f64);
-            entries.push(make_entry(
-                "OP-C3",
-                shape.name.clone(),
-                &shape.regime,
-                med_us,
-                host_gap,
-                bytes,
-                flops,
-                beta_peak_gbs,
-                f_peak_bf16,
-            ));
+            push_entry("OP-C3", shape.name.clone(), &shape.regime, "ro", sample, bytes, flops, f_peak_bf16);
         }
     }
 
     if !is_cpu && ops.contains(&OpId::OpC4) && backend.vt().adaln_modulate.is_some() {
         for shape in &spec.op_c4 {
-            let (med_us, host_gap) = time_adaln_shape(backend, shape, warmups, iters)?;
+            let sample = time_adaln_shape(backend, shape, &opts)?;
             let bytes = ((shape.rows * shape.hidden * 4) + (shape.num_mod_rows * shape.hidden * 4)) as f64;
-            entries.push(make_entry(
-                "OP-C4", shape.name.clone(), &shape.regime, med_us, host_gap, bytes, 0.0, beta_peak_gbs, 0.0,
-            ));
+            push_entry("OP-C4", shape.name.clone(), &shape.regime, "rw", sample, bytes, 0.0, 0.0);
         }
     }
 
     if !is_cpu && ops.contains(&OpId::OpC5) && backend.vt().qknorm_rope_3d.is_some() {
         for shape in &spec.op_c5 {
-            let (med_us, host_gap) = time_qknorm_rope_3d_shape(backend, shape, warmups, iters)?;
+            let sample = time_qknorm_rope_3d_shape(backend, shape, &opts)?;
             let bytes = (shape.tokens * (shape.n_heads_q + shape.n_heads_kv) * shape.head_dim * 4
                 + shape.tokens * (shape.rot_dim as i64) * 2) as f64;
-            entries.push(make_entry(
-                "OP-C5", shape.name.clone(), &shape.regime, med_us, host_gap, bytes, 0.0, beta_peak_gbs, 0.0,
-            ));
+            push_entry("OP-C5", shape.name.clone(), &shape.regime, "rw", sample, bytes, 0.0, 0.0);
         }
     }
 
     if !is_cpu && ops.contains(&OpId::OpC6) && backend.vt().dit_attn_varlen.is_some() {
         for shape in &spec.op_c6 {
-            let (med_us, host_gap) = time_dit_attn_shape(backend, shape, warmups, iters)?;
+            let sample = time_dit_attn_shape(backend, shape, &opts)?;
             let total = shape.batch * shape.seq_len;
             let in_eb = if shape.is_fp8 { 1i64 } else { 2i64 };
             let bytes = (total * (shape.n_heads_q * (in_eb + 2) + shape.n_heads_kv * 2 * in_eb) * shape.head_dim) as f64;
@@ -1722,53 +1858,50 @@ pub fn run_gate3(
                 * ((shape.seq_len * shape.seq_len) as f64)
                 * (shape.head_dim as f64);
             let fp = if shape.is_fp8 { f_peak_fp8 } else { f_peak_bf16 };
-            entries.push(make_entry(
-                "OP-C6", shape.name.clone(), &shape.regime, med_us, host_gap, bytes, flops, beta_peak_gbs, fp,
-            ));
+            push_entry("OP-C6", shape.name.clone(), &shape.regime, "ro", sample, bytes, flops, fp);
         }
     }
 
     if !is_cpu && ops.contains(&OpId::OpC7) && backend.vt().ulysses_pack_qkv.is_some() {
         for shape in &spec.op_c7 {
-            let (med_us, host_gap) = time_ulysses_pack_shape(backend, shape, warmups, iters)?;
+            let sample = time_ulysses_pack_shape(backend, shape, &opts)?;
             let bytes = (shape.local_rows * shape.n_heads * shape.head_dim * 3 * 2 * 2) as f64;
-            entries.push(make_entry(
-                "OP-C7", shape.name.clone(), &shape.regime, med_us, host_gap, bytes, 0.0, beta_peak_gbs, 0.0,
-            ));
+            push_entry("OP-C7", shape.name.clone(), &shape.regime, "rw", sample, bytes, 0.0, 0.0);
         }
     }
 
     if !is_cpu && ops.contains(&OpId::OpC8) && backend.vt().swiglu_quant.is_some() {
         for shape in &spec.op_c8 {
-            let (med_us, host_gap) = time_swiglu_quant_shape(backend, shape, warmups, iters)?;
+            let sample = time_swiglu_quant_shape(backend, shape, &opts)?;
             let out_eb = if shape.do_quant { 1i64 } else { 2i64 };
             let sf_b = if shape.do_quant { shape.rows * (shape.ffn_dim / 32) } else { 0 };
             let bytes = (shape.rows * (2 * shape.ffn_dim * 2 + shape.ffn_dim * out_eb) + sf_b) as f64;
-            entries.push(make_entry(
-                "OP-C8", shape.name.clone(), &shape.regime, med_us, host_gap, bytes, 0.0, beta_peak_gbs, 0.0,
-            ));
+            push_entry("OP-C8", shape.name.clone(), &shape.regime, "rw", sample, bytes, 0.0, 0.0);
         }
     }
 
     if !is_cpu && ops.contains(&OpId::OpC9) && backend.vt().temporal_groupnorm_silu.is_some() {
         for shape in &spec.op_c9 {
-            let (med_us, host_gap) = time_temporal_groupnorm_shape(backend, shape, warmups, iters)?;
+            let sample = time_temporal_groupnorm_shape(backend, shape, &opts)?;
             let eb = if shape.is_bf16 { 2i64 } else { 4i64 };
             let bytes = (shape.frames * shape.channels * shape.spatial * eb * 2) as f64;
-            entries.push(make_entry(
-                "OP-C9", shape.name.clone(), &shape.regime, med_us, host_gap, bytes, 0.0, beta_peak_gbs, 0.0,
-            ));
+            push_entry("OP-C9", shape.name.clone(), &shape.regime, "rw", sample, bytes, 0.0, 0.0);
         }
     }
 
     Ok(Gate3Report {
         baseline: HardwareBaseline {
             beta_peak_gbs,
+            beta_rw_peak_gbs,
+            launch_floor_t0_us,
             f_peak_bf16_tflops: f_peak_bf16,
             f_peak_fp8_tflops: f_peak_fp8,
             b_comm_unidir_gbs: b_comm_uni,
             b_comm_bidir_gbs: b_comm_bi,
             p2p_lat_4k_us: lat_4k,
+            precheck_used_mb,
+            precheck_total_mb,
+            device_occupied_warning,
         },
         entries,
     })

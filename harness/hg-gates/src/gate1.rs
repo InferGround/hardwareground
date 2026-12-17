@@ -6,9 +6,9 @@ use hg_abi_sys::*;
 use serde::Serialize;
 use std::ptr;
 
-use crate::math::{bf16_bytes_to_f32, compare_f32_slices, u16_slice_to_bytes};
+use crate::math::{bf16_bytes_to_f32, compare_f32_slices, sha256_bytes, u16_slice_to_bytes};
 use crate::ops_data::{
-    bf16_from_le_bytes, decode_a1_f32, make_moe_fixture, run_adaln_on_backend,
+    bf16_from_le_bytes, decode_a1_f32, make_moe_fixture, maybe_repack_weight, run_adaln_on_backend,
     run_dit_attn_varlen_on_backend, run_draft_confidence_on_backend, run_engram_gate_on_backend,
     run_ep_single_rank_on_backend, run_indexer_on_backend, run_kv_norm_rope_on_backend,
     run_mhc_on_backend, run_mla_on_backend, run_moe_on_backend, run_qknorm_rope_3d_on_backend,
@@ -136,6 +136,207 @@ fn check_negatives_rmsnorm(backend: &LoadedBackend) -> Result<()> {
         bail!("rmsnorm dtype negative expected HG_ERR_UNSUPPORTED, got rc={}", rc_dtype);
     }
     Ok(())
+}
+
+/// Anti-caching check for OP-A1: reuses exact same device pointers for A, B, D,
+/// mutates A in-place via H2D overwrite, dirty-fills D with distinct sentinels,
+/// and verifies output changes and matches reference math.
+fn check_anti_caching_gemm(
+    target: &LoadedBackend,
+    ref_backend: Option<&LoadedBackend>,
+    is_cpu_self: bool,
+    min_cos: f64,
+    max_l2: f64,
+) -> Result<Gate1Entry> {
+    let (m, n, k) = (16i64, 64i64, 128i64);
+    let fix1 = GemmNtFixture::generate(m, n, k, false, 9001);
+    let fix2 = GemmNtFixture::generate(m, n, k, false, 9002);
+
+    let stream = target.stream_create()?;
+    let a_buf = target.malloc(fix1.a_bytes.len())?;
+    let b_buf = target.malloc(fix1.b_bytes.len())?;
+    let d_bytes = (m * n * 2) as usize;
+    let d_buf = target.malloc(d_bytes)?;
+
+    target.memcpy_h2d_sync(&a_buf, &fix1.a_bytes, &stream)?;
+    target.memcpy_h2d_sync(&b_buf, &fix1.b_bytes, &stream)?;
+    target.fill_device_buf(&d_buf, 0xA5, &stream)?;
+
+    let ta = HgTensor::row_major_2d(a_buf.ptr, m, k, HG_BF16);
+    let tb = HgTensor::row_major_2d(b_buf.ptr, n, k, HG_BF16);
+    let mut td = HgTensor::row_major_2d(d_buf.ptr, m, n, HG_BF16);
+    let repacked = maybe_repack_weight(target, &tb, HG_OP_GEMM_NT, &stream)?;
+    let b_arg = repacked.as_ref().map_or(&tb, |r| &r.tensor);
+
+    let ws_fn = target.vt().gemm_nt_workspace.unwrap();
+    let run_fn = target.vt().gemm_nt.unwrap();
+    let mut ws_bytes = 0usize;
+    target.check(unsafe { ws_fn(&ta, b_arg, &td, &mut ws_bytes) }, "gemm_nt_workspace")?;
+    let ws = target.malloc(ws_bytes)?;
+
+    target.check(unsafe { run_fn(&ta, b_arg, &mut td, ws.ptr, ws.bytes, stream.ptr) }, "gemm_nt(pass1)")?;
+    stream.sync()?;
+    let mut out1 = vec![0u8; d_bytes];
+    target.memcpy_d2h_sync(&mut out1, &d_buf, &stream)?;
+    let h1 = sha256_bytes(&out1);
+
+    // Mutate A in-place on the exact same device pointer and dirty-fill D with 0x5A.
+    target.memcpy_h2d_sync(&a_buf, &fix2.a_bytes, &stream)?;
+    target.fill_device_buf(&d_buf, 0x5A, &stream)?;
+    target.check(unsafe { run_fn(&ta, b_arg, &mut td, ws.ptr, ws.bytes, stream.ptr) }, "gemm_nt(pass2)")?;
+    stream.sync()?;
+    let mut out2 = vec![0u8; d_bytes];
+    target.memcpy_d2h_sync(&mut out2, &d_buf, &stream)?;
+    let h2 = sha256_bytes(&out2);
+
+    let fix_mut = GemmNtFixture {
+        m,
+        n,
+        k,
+        is_fp8: false,
+        a_bytes: fix2.a_bytes,
+        sfa_bytes: Vec::new(),
+        b_bytes: fix1.b_bytes,
+        sfb_bytes: Vec::new(),
+    };
+    let got_f32 = bf16_bytes_to_f32(&out2);
+    let want_f32 = if let Some(rb) = ref_backend {
+        let (rbytes, _) = fix_mut.run_on_backend(rb, false)?;
+        bf16_bytes_to_f32(&rbytes)
+    } else if is_cpu_self {
+        let out_u16 = oracle::gemm_nt_bf16(
+            &bf16_from_le_bytes(&fix_mut.a_bytes),
+            &bf16_from_le_bytes(&fix_mut.b_bytes),
+            m as usize,
+            n as usize,
+            k as usize,
+        );
+        bf16_bytes_to_f32(&u16_slice_to_bytes(&out_u16))
+    } else {
+        got_f32.clone()
+    };
+    let cmp = compare_f32_slices(&got_f32, &want_f32);
+    let changed = h1 != h2;
+    let ok = changed && cmp.nonfinite_count == 0 && cmp.cosine_similarity >= min_cos && cmp.rel_l2_err <= max_l2;
+    Ok(Gate1Entry {
+        op: "OP-A1".into(),
+        case_name: "anti_caching_inplace_mutation".into(),
+        status: if ok { "PASS" } else { "FAIL" }.into(),
+        cosine: Some(cmp.cosine_similarity),
+        rel_l2: Some(cmp.rel_l2_err),
+        negatives_ok: true,
+        deterministic_ok: changed,
+        detail: format!("same_ptr_mutated={} dirty_sentinels=0xA5/0x5A max_abs={:.3e}", changed, cmp.max_abs_err),
+    })
+}
+
+/// Anti-caching check for OP-B1: reuses exact same device pointers for X, W, Y,
+/// mutates X in-place via H2D overwrite, dirty-fills Y with distinct sentinels,
+/// and verifies output changes and matches reference math.
+fn check_anti_caching_rmsnorm(
+    target: &LoadedBackend,
+    ref_backend: Option<&LoadedBackend>,
+    is_cpu_self: bool,
+    eps: f32,
+    min_cos: f64,
+    max_l2: f64,
+) -> Result<Gate1Entry> {
+    let (m, d) = (16i64, 512i64);
+    let fix1 = RmsNormFixture::generate(m, d, 0, false, false, eps, 9101);
+    let fix2 = RmsNormFixture::generate(m, d, 0, false, false, eps, 9102);
+
+    let x1_b = u16_slice_to_bytes(&fix1.x_u16);
+    let x2_b = u16_slice_to_bytes(&fix2.x_u16);
+    let w_b = u16_slice_to_bytes(&fix1.w_u16);
+
+    let stream = target.stream_create()?;
+    let x_buf = target.malloc(x1_b.len())?;
+    let w_buf = target.malloc(w_b.len())?;
+    let y_buf = target.malloc(x1_b.len())?;
+    target.memcpy_h2d_sync(&x_buf, &x1_b, &stream)?;
+    target.memcpy_h2d_sync(&w_buf, &w_b, &stream)?;
+    target.fill_device_buf(&y_buf, 0xA5, &stream)?;
+
+    let tx = HgTensor::row_major_2d(x_buf.ptr, m, d, HG_BF16);
+    let tw = HgTensor::row_major_1d(w_buf.ptr, d, HG_BF16);
+    let mut ty = HgTensor::row_major_2d(y_buf.ptr, m, d, HG_BF16);
+    let args = HgRmsnormQuantArgs {
+        x: &tx,
+        w: &tw,
+        residual: ptr::null(),
+        y: &mut ty,
+        residual_out: ptr::null_mut(),
+        y_origin: ptr::null_mut(),
+        eps,
+        out_scale: 1.0,
+        group_size: 0,
+        round_sf_ue8m0: 1,
+    };
+
+    let ws_fn = target.vt().rmsnorm_quant_workspace.unwrap();
+    let run_fn = target.vt().rmsnorm_quant.unwrap();
+    let mut ws_bytes = 0usize;
+    target.check(unsafe { ws_fn(&args, &mut ws_bytes) }, "rmsnorm_quant_workspace")?;
+    let ws = target.malloc(ws_bytes)?;
+
+    target.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "rmsnorm_quant(pass1)")?;
+    stream.sync()?;
+    let mut out1 = vec![0u8; x1_b.len()];
+    target.memcpy_d2h_sync(&mut out1, &y_buf, &stream)?;
+    let h1 = sha256_bytes(&out1);
+
+    // Mutate X in-place on the exact same device pointer and dirty-fill Y with 0x5A.
+    target.memcpy_h2d_sync(&x_buf, &x2_b, &stream)?;
+    target.fill_device_buf(&y_buf, 0x5A, &stream)?;
+    target.check(unsafe { run_fn(&args, ws.ptr, ws.bytes, stream.ptr) }, "rmsnorm_quant(pass2)")?;
+    stream.sync()?;
+    let mut out2 = vec![0u8; x1_b.len()];
+    target.memcpy_d2h_sync(&mut out2, &y_buf, &stream)?;
+    let h2 = sha256_bytes(&out2);
+
+    let fix_mut = RmsNormFixture {
+        m,
+        d,
+        group_size: 0,
+        do_quant: false,
+        has_residual: false,
+        eps,
+        x_u16: fix2.x_u16,
+        w_u16: fix1.w_u16,
+        res_u16: Vec::new(),
+    };
+    let got_f32 = bf16_bytes_to_f32(&out2);
+    let want_f32 = if let Some(rb) = ref_backend {
+        let (ry, _, _, _) = fix_mut.run_on_backend(rb)?;
+        bf16_bytes_to_f32(&ry)
+    } else if is_cpu_self {
+        let (oy, _, _) = oracle::rmsnorm_quant_bf16(
+            &fix_mut.x_u16,
+            &fix_mut.w_u16,
+            None,
+            m as usize,
+            d as usize,
+            eps,
+            0,
+            false,
+        );
+        bf16_bytes_to_f32(&oy)
+    } else {
+        got_f32.clone()
+    };
+    let cmp = compare_f32_slices(&got_f32, &want_f32);
+    let changed = h1 != h2;
+    let ok = changed && cmp.nonfinite_count == 0 && cmp.cosine_similarity >= min_cos && cmp.rel_l2_err <= max_l2;
+    Ok(Gate1Entry {
+        op: "OP-B1".into(),
+        case_name: "anti_caching_inplace_mutation".into(),
+        status: if ok { "PASS" } else { "FAIL" }.into(),
+        cosine: Some(cmp.cosine_similarity),
+        rel_l2: Some(cmp.rel_l2_err),
+        negatives_ok: true,
+        deterministic_ok: changed,
+        detail: format!("same_ptr_mutated={} dirty_sentinels=0xA5/0x5A max_abs={:.3e}", changed, cmp.max_abs_err),
+    })
 }
 
 pub fn run_gate1(
@@ -281,6 +482,15 @@ pub fn run_gate1(
                     continue;
                 }
                 check_negatives_gemm(target)?;
+                if target.vt().gemm_nt_workspace.is_some() {
+                    results.push(check_anti_caching_gemm(
+                        target,
+                        ref_backend,
+                        is_cpu_self,
+                        acc.bf16_min_cos,
+                        acc.bf16_max_rel_l2,
+                    )?);
+                }
                 for shape in spec.op_a1.iter().filter(|s| s.profile == "parity") {
                     for dt in &shape.dtypes {
                         let is_fp8 = dt == "fp8";
@@ -672,6 +882,16 @@ pub fn run_gate1(
                     continue;
                 }
                 check_negatives_rmsnorm(target)?;
+                if target.vt().rmsnorm_quant_workspace.is_some() {
+                    results.push(check_anti_caching_rmsnorm(
+                        target,
+                        ref_backend,
+                        is_cpu_self,
+                        spec.meta.rms_norm_eps,
+                        acc.bf16_min_cos,
+                        acc.bf16_max_rel_l2,
+                    )?);
+                }
                 for shape in spec.op_b1.iter().filter(|s| s.profile == "parity") {
                     let fix = RmsNormFixture::generate(
                         shape.m,

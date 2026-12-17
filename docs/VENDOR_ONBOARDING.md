@@ -97,6 +97,54 @@ Unimplemented vtable slots MUST remain `NULL` (they are reported as `SKIPPED` ra
 
 | Gate | Pass Criteria | Common Pitfalls |
 | -- | -- | -- |
-| **Gate 1 (Accuracy, Negatives, Determinism)** | BF16 `cos >= 0.9999`, `rel_l2 <= 1e-2`; FP8 `cos >= 0.999`, `rel_l2 <= 3e-2`; negative shape/null tests return non-zero without crashing; 2 consecutive runs match SHA-256 bit-for-bit | Non-deterministic atomic reduction order; missing null/shape validation; wrong UE8M0 rounding direction |
+| **Gate 1 (Accuracy, Negatives, Determinism & Anti-Caching)** | BF16 `cos >= 0.9999`, `rel_l2 <= 1e-2`; FP8 `cos >= 0.999`, `rel_l2 <= 3e-2`; negative shape/null tests return non-zero without crashing; 3 consecutive runs match SHA-256 bit-for-bit; output buffers pre-filled with `0xA5`/`0x5A` dirty sentinels to catch partial writes; in-place input mutation verifies no pointer caching | Non-deterministic atomic reduction order; missing null/shape validation; unwritten output tail elements; wrong UE8M0 rounding direction |
 | **Gate 2 (System Compliance)** | `0 B` hot-path memory delta; `< 20 us` async host launch latency; Graph Capture + 100× Replay SHA-256 matches eager; 8-process EP8 exits cleanly; `ldd` has zero `libpython`/`libtorch` | Hidden `malloc`/workspace allocation inside kernel launch; host-side heuristic search taking `> 20 us` (cache compiled kernel handles!); D2H sync inside kernel breaking Graph Capture |
-| **Gate 3 (Empirical Roofline)** | Measured against **your own hardware's** empirical `beta_peak` (`RT-04`), `F_peak` (`OP-A1`), and `B_comm` (`RT-05`) — fair cross-architecture MBU/MFU comparison | Measuring against datasheet peaks instead of empirical ceilings; un-vectorized memory-bound kernels |
+| **Gate 3 (Empirical Roofline)** | Dual bandwidth anchors: Read-Only `beta_ro_peak` (`RT-04`) for weight-heavy ops + Read-Write `beta_rw_peak` (`RT-02` D2D copy) for streaming ops; dispatch floor `t0` (`us`); unclamped MBU/MFU with explicit `L2_RESIDENT` / `launch_bound` / `memory_bound` / `compute_bound` attribution; two-block `jitter_pct` check (`--retest-on-jitter`, `--strict-idle`) | Measuring against datasheet peaks instead of empirical ceilings; shared-host GPU contention or thermal throttling (`NOISY` status); un-vectorized memory-bound kernels |
+
+Every generated report also embeds a tamper-evident **`provenance`** block (`backend_sha256`, `backend_size_bytes`, `spec_sha256`, `ldd_needed`, `hostname`, `os_kernel`, `timestamp_utc`) so certified `.so` binaries and spec thresholds can be audited end-to-end.
+
+---
+
+## 4. Automated Kernel Optimization / Coding Agent Loop
+
+HardwareGround remains strictly **pure Rust + C99 (zero Python runtime)**. External kernel-optimization agents (e.g., EvoKernel, LLM coding agents, or internal autotuners) can integrate directly via subprocess using `--ops <op_id> --json-stdout`:
+
+```bash
+# Single-operator fast scoring loop (stdout is pure JSON; progress goes to stderr)
+./target/release/hg-verify \
+  --backend ./libhg_<vendor>.so \
+  --ref-backend ./backends/cpu-ref/build/libhg_cpu_ref.so \
+  --spec ./spec/dsv41f/v1/shapes.toml \
+  --gate all \
+  --ops op_b1 \
+  --retest-on-jitter \
+  --json-stdout
+```
+
+### Exit Code Contract
+- **`0`**: `overall_pass == true` (all executed Gate 1 & Gate 2 checks passed).
+- **`1`**: `overall_pass == false` (verification completed, at least one Gate 1 or Gate 2 check failed).
+- **`2`**: Setup / CLI / `dlopen` / runtime error (or `--strict-idle` detected an occupied device before Gate 3).
+
+### Key JSON Fields for Agent Scoring
+- `overall_pass`: boolean gate verdict (require `true` before considering latency).
+- `gate1[]`: per-case `status`, `cosine`, `rel_l2`, `negatives_ok`, `deterministic_ok`.
+- `gate2[]`: `mem_delta_bytes` (must be `0`), `host_launch_us`, `graph_match`.
+- `gate3.baseline`: `beta_peak_gbs` (RO), `beta_rw_peak_gbs` (RW), `launch_floor_t0_us`, `f_peak_bf16_tflops`, `f_peak_fp8_tflops`, `precheck_used_mb`, `device_occupied_warning`.
+- `gate3.entries[]`: `median_us`, `floor_us`, `roofline_eff` (`floor_us / median_us`), `bound_by`, `status` (`MEASURED` | `L2_RESIDENT` | `NOISY`), `jitter_pct`, `retests`, `mbu`, `mfu`.
+- `provenance`: `backend_sha256`, `spec_sha256`, `ldd_needed`, `timestamp_utc`.
+
+---
+
+## Appendix A: Multi-Accelerator Environment & SMI Reference
+
+`hg-verify` itself never hardcodes vendor SMI tools (it uses `RT-01 rt_mem_info` for vendor-neutral idle prechecks). For host/container setup before running `hg-verify`, refer to the common accelerator conventions below:
+
+| Vendor / Accelerator | SMI CLI | Visible-Device Env Var | Typical Container Device Pass-Through |
+| -- | -- | -- | -- |
+| **NVIDIA (B200 / H100)** | `nvidia-smi` | `CUDA_VISIBLE_DEVICES` | `--gpus all` (or `--gpus '"device=0,1"'`) |
+| **Enflame (GCU / L600)** | `efsmi` | `TOPS_VISIBLE_DEVICES` | `--device=/dev/gcu*` (or Enflame container runtime) |
+| **Huawei Ascend (910B/C)** | `npu-smi info` | `ASCEND_RT_VISIBLE_DEVICES` | `--device=/dev/davinci* --device=/dev/davinci_manager` |
+| **Hygon DCU** | `hy-smi` / `rocm-smi` | `HIP_VISIBLE_DEVICES` | `--device=/dev/kfd --device=/dev/dri` |
+| **Moore Threads (MUSA)** | `mthreads-gmi` | `MUSA_VISIBLE_DEVICES` | `--runtime=mthreads` |
+| **MetaX (MACA)** | `mx-smi` | `CUDA_VISIBLE_DEVICES` | `--device=/dev/dri --device=/dev/mxcd` |
