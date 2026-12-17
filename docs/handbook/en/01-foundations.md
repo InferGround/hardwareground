@@ -45,25 +45,32 @@ At the operator level, video DiT differs from LLMs in **four major ways**:
 
 Raw microseconds alone cannot tell you whether a kernel is well-optimized across different chips. HardwareGround Gate 3 uses the **Empirical Roofline Model**.
 
-### 1.2.1 Three Empirically Measured Hardware Ceilings (Not Datasheet Peaks)
+### 1.2.1 Empirically Measured Hardware Anchors (Not Datasheet Peaks)
 
-Datasheet peaks assume ideal boost clocks and zero thermal throttling. Gate 3 measures **three real physical ceilings** on your own device before benchmarking any operator:
+Datasheet peaks assume ideal boost clocks and zero thermal throttling. Gate 3 measures **real physical anchors** on your own device before benchmarking any operator:
 
-1. **Empirical HBM Streaming Bandwidth `beta_peak` (GB/s)**: Measured by `RT-04` streaming `>= 512 MiB` sequentially through compute cores (B200 empirical: `~6,740–6,820 GB/s`, ~85% of 8,000 GB/s theoretical).
-2. **Empirical Matrix Throughput `F_peak` (TFLOPS)**: Measured by `OP-A1` large square GEMM (e.g., `8192×5120×5120`) in BF16 and FP8 (B200 empirical: `~1,635 TFLOPS` BF16 / `~3,000 TFLOPS` FP8).
-3. **Empirical Inter-Device Bandwidth `B_comm` (GB/s) & Small-Message Latency**: Measured by `RT-05` between GPU 0↔1 (B200 NVLink empirical: `~708 GB/s` unidir, `~1,170 GB/s` bidir, `~3.6 us` 4 KB latency).
+1. **Dual HBM Streaming Bandwidth Anchors (`beta_ro_peak` & `beta_rw_peak`, GB/s)**:
+   - **Read-Only anchor `beta_ro_peak` (`RT-04`)**: Streams `>= 512 MiB` sequentially through compute cores (B200 empirical: `~6,740–6,820 GB/s`, ~85% of 8,000 GB/s theoretical). Used for weight-dominated read-heavy ops (`OP-A1`, `OP-A2`, `OP-A3`, `OP-A4`, `OP-B3`, `OP-B5`, `OP-C2`, `OP-C3`, `OP-C6`).
+   - **Read-Write anchor `beta_rw_peak` (`RT-02` D2D copy)**: Copies a large device buffer (`read N + write N = 2N` bytes) via `rt_memcpy_async(..., HG_MEMCPY_D2D)`. Typically 10%–20% lower than pure read-only bandwidth on HBM stacks; used for read+write streaming ops (`OP-B1`, `OP-B2`, `OP-B4`, `OP-C1`, `OP-C4`, `OP-C5`, `OP-C7`, `OP-C8`, `OP-C9`).
+2. **Minimum Dispatch / Graph-Replay Floor `t0` (us)**: Measured by replaying a minimal 64-byte D2D copy through `RT-02`/`RT-03`. Establishes the physical launch-latency floor for tiny decode shapes (`M = 1..16`).
+3. **Empirical Matrix Throughput `F_peak` (TFLOPS)**: Measured by `OP-A1` large square GEMM (e.g., `8192×5120×5120`) in BF16 and FP8 (B200 empirical: `~1,635 TFLOPS` BF16 / `~3,000 TFLOPS` FP8).
+4. **Empirical Inter-Device Bandwidth `B_comm` (GB/s) & Small-Message Latency**: Measured by `RT-05` between GPU 0↔1 (B200 NVLink empirical: `~708 GB/s` unidir, `~1,170 GB/s` bidir, `~3.6 us` 4 KB latency).
 
-### 1.2.2 Arithmetic Intensity, Ridge Point, MBU, and MFU
+### 1.2.2 Arithmetic Intensity, Attainable Floor, MBU/MFU, and `L2_RESIDENT`
 
-For an operator execution with minimum theoretical $\text{FLOPs}$, minimum memory traffic $\text{Bytes}$, and median device latency $t$ (seconds):
+For an operator execution with minimum theoretical $\text{FLOPs}$, minimum memory traffic $\text{Bytes}$, bandwidth anchor $\beta_{\text{anchor}} \in \{\beta_{\text{ro}}, \beta_{\text{rw}}\}$, and median device latency $t$ (seconds):
 
 - **Arithmetic Intensity**: $\text{AI} = \dfrac{\text{FLOPs}}{\text{Bytes}}$ (FLOP/Byte)
-- **Hardware Ridge Point**: $\text{AI}_{\text{ridge}} = \dfrac{F_{\text{peak}}}{\beta_{\text{peak}}}$
+- **Hardware Ridge Point**: $\text{AI}_{\text{ridge}} = \dfrac{F_{\text{peak}}}{\beta_{\text{anchor}}}$
   - On B200: `~240 FLOP/Byte` (BF16) and `~441 FLOP/Byte` (FP8).
-  - If $\text{AI} < \text{AI}_{\text{ridge}}$, the operator is **Memory-Bound**, judged by **MBU (Memory Bandwidth Utilization)**:
-    $$\text{MBU} = \frac{\text{Bytes} / t}{\beta_{\text{peak}}} \times 100\%$$
-  - If $\text{AI} \ge \text{AI}_{\text{ridge}}$, the operator is **Compute-Bound**, judged by **MFU (Model FLOPs Utilization)**:
-    $$\text{MFU} = \frac{\text{FLOPs} / t}{F_{\text{peak}}} \times 100\%$$
+  - **MBU (Memory Bandwidth Utilization)** and **MFU (Model FLOPs Utilization)** are reported **unclamped** (never silently capped at `100%`):
+    $$\text{MBU} = \frac{\text{Bytes} / t}{\beta_{\text{anchor}}} \times 100\%, \qquad \text{MFU} = \frac{\text{FLOPs} / t}{F_{\text{peak}}} \times 100\%$$
+- **Attainable Time Floor & Bottleneck Attribution (`bound_by` & `Eff %`)**:
+  $$t_{\text{floor}} = \max\!\left(t_0,\; \frac{\text{Bytes}}{\beta_{\text{anchor}}},\; \frac{\text{FLOPs}}{F_{\text{peak}}}\right), \qquad \text{Eff} = \frac{t_{\text{floor}}}{t} \times 100\%$$
+  - **`launch_bound`**: $t_0$ dominates — the shape is so small (e.g., `M=1` RMSNorm) that hardware launch overhead dominates over HBM traffic. Don't misread a low MBU here as a bad kernel; check `Eff %` against `t0` instead.
+  - **`memory_bound`**: $\text{Bytes}/\beta_{\text{anchor}}$ dominates — optimize fusion and 128-bit vectorized memory access.
+  - **`compute_bound`**: $\text{FLOPs}/F_{\text{peak}}$ dominates — optimize SRAM tiling and tensor-unit occupancy.
+  - **`l2_resident` (status `L2_RESIDENT`)**: Measured MBU exceeds `100%` because hot working sets stay inside on-chip L2/SRAM cache across replay iterations. Gate 3 reports the true >100% number explicitly rather than clamping it.
 
 > **Practical Optimization Rule**:
 > - For memory-bound ops (`RMSNorm`, `RoPE`, `AdaLN`, `SwiGLU`, `mHC`, Decode GEMM/MoE), saving arithmetic instructions barely helps — **fusing ops into one HBM read + one HBM write and using 128-bit vectorized loads/stores** is what pushes MBU from 25% to **75%–94%**.

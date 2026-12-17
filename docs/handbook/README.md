@@ -28,7 +28,7 @@
 | **第 1 章** | [01-foundations.md](01-foundations.md) | **大模型与视频模型底层基础**：Prefill vs Decode、扩散去噪、Roofline 屋顶线（MBU/MFU/算术强度）、BF16/FP8/UE8M0/MXFP4 位级原理、Tensor Stride 与权重重排、异步流/静态图/多卡并行 | 30 分钟 |
 | **第 2 章** | [02-models-architecture.md](02-models-architecture.md) | **四大目标模型架构全景与数据流图**：`dsv41f/v1`、`glm53/v1`、`hy4/v1` 与视频模型 `mxh3/v1` 的逐层计算图、维度参数与算子需求总对照表 | 25 分钟 |
 | **第 3 章** | [03-operators-reference.md](03-operators-reference.md) | **全部 24 组原语与算子逐项精讲**：`RT-01~05`、`OP-A1~A5`、`OP-B1~B5`、`OP-C1~C9` 的物理意义、精确公式、内存布局、典型陷阱与高性能实现技巧 | 60 分钟（可按需查阅） |
-| **第 4 章** | [04-abi-verification-and-debugging.md](04-abi-verification-and-debugging.md) | **ABI 接入、三道门验收与排错手册**：从零编译对接、`hg-verify` 命令速查、Gate 1/2/3 判定细则、12 类真实故障排查与 B200 成绩单同口径解读 | 35 分钟 |
+| **第 4 章** | [04-abi-verification-and-debugging.md](04-abi-verification-and-debugging.md) | **ABI 接入、三道门验收与排错手册**：从零编译对接、`hg-verify` 命令速查、Gate 1/2/3 判定细则、14 类真实故障排查与 B200 成绩单同口径解读 | 35 分钟 |
 
 ---
 

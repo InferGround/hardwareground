@@ -45,25 +45,32 @@ flowchart LR
 
 新手常问：“我的算子跑了 `80 us`，这算快还是慢？”——脱离硬件天花板谈绝对微秒数没有意义。HardwareGround Gate 3 采用工业界标准的 **实测屋顶线模型（Empirical Roofline）**。
 
-### 1.2.1 三个实测硬件天花板（而不是 PPT 理论值）
+### 1.2.1 实测硬件锚点（而不是 PPT 理论值）
 
-芯片规格书（Datasheet）上的峰值往往是理想频率/零散热降频下的上限。HardwareGround 要求在验收开始时，用目标芯片自己跑出 **3 个真实物理天花板**：
+芯片规格书（Datasheet）上的峰值往往是理想频率/零散热降频下的上限。HardwareGround 要求在验收开始时，用目标芯片自己跑出 **4 组真实物理锚点**：
 
-1. **实测显存带宽 `beta_peak`（GB/s）**：由 `RT-04` 探针通过计算核心流式顺序读取 `>= 512 MiB` HBM 测得（B200 实测约 `6,740 ~ 6,820 GB/s`，约为理论 8,000 GB/s 的 85%）。
-2. **实测张量算力 `F_peak`（TFLOPS）**：由 `OP-A1` 大方阵（如 `8192×5120×5120`）测得，分 BF16 与 FP8 两档（B200 实测约 `1,635 TFLOPS` BF16 / `3,000 TFLOPS` FP8）。
-3. **实测卡间互联带宽 `B_comm`（GB/s）与小包延迟**：由 `RT-05` 测得 GPU 0↔1 单向/双向 P2P 带宽及 4 KB 小消息延迟（B200 NVLink 实测单向 `~708 GB/s`、双向 `~1,170 GB/s`、4 KB 延迟 `~3.6 us`）。
+1. **双显存带宽锚点 `beta_ro_peak` 与 `beta_rw_peak`（GB/s）**：
+   - **只读归约带宽 `beta_ro_peak`（`RT-04`）**：通过计算核心流式顺序读取 `>= 512 MiB` HBM 测得（B200 实测约 `6,740 ~ 6,820 GB/s`，约为理论 8,000 GB/s 的 85%）。用于锚定权重读取主导的算子（`OP-A1/A2/A3/A4`、`OP-B3/B5`、`OP-C2/C3/C6`）。
+   - **读写流带宽 `beta_rw_peak`（`RT-02` D2D 拷贝）**：对大缓冲区执行设备内拷贝（读 N + 写 N = 2N 字节）测得，真实 HBM 上通常比纯只读低 10%–20%。用于锚定流式读写算子（`OP-B1/B2/B4`、`OP-C1/C4/C5/C7/C8/C9`）。
+2. **硬件最小发射下界 `t0`（us）**：通过 `RT-02`/`RT-03` 测量最小 64B D2D 拷贝的图重放中位耗时，刻画小形状（如 Decode `M=1..16`）的固定发射开销下限。
+3. **实测张量算力 `F_peak`（TFLOPS）**：由 `OP-A1` 大方阵（如 `8192×5120×5120`）测得，分 BF16 与 FP8 两档（B200 实测约 `1,635 TFLOPS` BF16 / `3,000 TFLOPS` FP8）。
+4. **实测卡间互联带宽 `B_comm`（GB/s）与小包延迟**：由 `RT-05` 测得 GPU 0↔1 单向/双向 P2P 带宽及 4 KB 小消息延迟（B200 NVLink 实测单向 `~708 GB/s`、双向 `~1,170 GB/s`、4 KB 延迟 `~3.6 us`）。
 
-### 1.2.2 算术强度（Arithmetic Intensity）与 MBU / MFU
+### 1.2.2 算术强度、可达时间下界、MBU/MFU 与 `L2_RESIDENT`
 
-对任意算子的一次调用，令其最小理论计算量为 $\text{FLOPs}$，最小理论显存读写字节数为 $\text{Bytes}$，实测中位耗时为 $t$（秒）：
+对任意算子的一次调用，令其最小理论计算量为 $\text{FLOPs}$，最小理论显存读写字节数为 $\text{Bytes}$，对应带宽锚点为 $\beta_{\text{anchor}} \in \{\beta_{\text{ro}}, \beta_{\text{rw}}\}$，实测中位耗时为 $t$（秒）：
 
 - **算术强度**：$\text{AI} = \dfrac{\text{FLOPs}}{\text{Bytes}}$（单位：FLOP/Byte）
-- **芯片屋顶线拐点（Ridge Point）**：$\text{AI}_{\text{ridge}} = \dfrac{F_{\text{peak}}}{\beta_{\text{peak}}}$
-  - 以 B200 为例：BF16 拐点约为 `1635 TFLOPS / 6.8 TB/s ≈ 240 FLOP/Byte`；FP8 拐点约为 `3000 / 6.8 ≈ 441 FLOP/Byte`。
-  - 当算子的 $\text{AI} < \text{AI}_{\text{ridge}}$ 时，它是**访存受限（Memory-Bound）**，主看 **MBU（显存带宽利用率）**：
-    $$\text{MBU} = \frac{\text{Bytes} / t}{\beta_{\text{peak}}} \times 100\%$$
-  - 当算子的 $\text{AI} \ge \text{AI}_{\text{ridge}}$ 时，它是**计算受限（Compute-Bound）**，主看 **MFU（有效算力利用率）**：
-    $$\text{MFU} = \frac{\text{FLOPs} / t}{F_{\text{peak}}} \times 100\%$$
+- **芯片屋顶线拐点（Ridge Point）**：$\text{AI}_{\text{ridge}} = \dfrac{F_{\text{peak}}}{\beta_{\text{anchor}}}$
+  - 以 B200 为例：BF16 拐点约为 `240 FLOP/Byte`，FP8 拐点约为 `441 FLOP/Byte`。
+  - **MBU（显存带宽利用率）** 与 **MFU（有效算力利用率）** 均**不做 100% 截断**，如实输出：
+    $$\text{MBU} = \frac{\text{Bytes} / t}{\beta_{\text{anchor}}} \times 100\%, \qquad \text{MFU} = \frac{\text{FLOPs} / t}{F_{\text{peak}}} \times 100\%$$
+- **可达物理下界与瓶颈归因（`bound_by` 与 `Eff %`）**：
+  $$t_{\text{floor}} = \max\!\left(t_0,\; \frac{\text{Bytes}}{\beta_{\text{anchor}}},\; \frac{\text{FLOPs}}{F_{\text{peak}}}\right), \qquad \text{Eff} = \frac{t_{\text{floor}}}{t} \times 100\%$$
+  - **`launch_bound`（发射受限）**：$t_0$ 主导——小形状（例如 `M=1` 的 RMSNorm）总字节极少，耗时卡在硬件固定发射延迟上。此时 MBU 数值偏低并不代表算子写得差，应重点看相对 `t0` 的可达效率 `Eff %`。
+  - **`memory_bound`（访存受限）**：$\text{Bytes}/\beta_{\text{anchor}}$ 主导——优化核心是算子融合与 128-bit 宽向量读写。
+  - **`compute_bound`（计算受限）**：$\text{FLOPs}/F_{\text{peak}}$ 主导——优化核心是片上 SRAM 分块与矩阵计算单元打满。
+  - **`l2_resident`（状态标为 `L2_RESIDENT`）**：当小工作集在连续重放中常驻 L2/片上缓存时，有效带宽可能超过 HBM 峰值（MBU > 100%）。Gate 3 不再静默压成 `100%`，而是如实输出并打标提醒。
 
 > **核心工程推论**：
 > - 对 `RMSNorm`、`RoPE`、`AdaLN`、`SwiGLU`、`mHC`、`Decode M=1~64 GEMM`、`MoE Decode` 等算子，算术强度只有 `0.5 ~ 60 FLOP/Byte`，优化目标不是“省几次乘法”，而是**把所有零散算子融合成一次显存读+一次显存写（Kernel Fusion），并用 128-bit 宽向量读写打满 HBM 总线（MBU 冲到 75%~94%）**！

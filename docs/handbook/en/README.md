@@ -28,7 +28,7 @@ This handbook builds a complete, ground-up understanding of LLM and Video DiT op
 | **Chapter 1** | [01-foundations.md](01-foundations.md) | **LLM & Video Model Foundations**: Prefill vs. Decode, diffusion denoising, Empirical Roofline (`MBU`/`MFU`/Arithmetic Intensity), BF16/FP8/UE8M0/MXFP4 bit-level formats, Tensor Stride & weight repacking, async streams/static graphs/multi-GPU parallelism | 30 min |
 | **Chapter 2** | [02-models-architecture.md](02-models-architecture.md) | **Target Model Architectures & Dataflows**: Full layer dataflow diagrams, tensor shapes, and operator matrix across `dsv41f/v1`, `glm53/v1`, `hy4/v1`, and `mxh3/v1` | 25 min |
 | **Chapter 3** | [03-operators-reference.md](03-operators-reference.md) | **Complete Reference for All 24 Primitives & Operators**: `RT-01~05`, `OP-A1~A5`, `OP-B1~B5`, `OP-C1~C9` — intuition, exact equations, memory layouts, pitfalls, and high-MBU/MFU tuning techniques | 60 min (reference) |
-| **Chapter 4** | [04-abi-verification-and-debugging.md](04-abi-verification-and-debugging.md) | **ABI Integration, 3-Gate Certification & Troubleshooting Playbook**: Zero-NDA bring-up, `hg-verify` CLI cheatsheet, Gate 1/2/3 rules, 12 real-world debugging recipes, and fair comparison against 8×B200 scorecards | 35 min |
+| **Chapter 4** | [04-abi-verification-and-debugging.md](04-abi-verification-and-debugging.md) | **ABI Integration, 3-Gate Certification & Troubleshooting Playbook**: Zero-NDA bring-up, `hg-verify` CLI cheatsheet, Gate 1/2/3 rules, 14 real-world debugging recipes, and fair comparison against 8×B200 scorecards | 35 min |
 
 ---
 

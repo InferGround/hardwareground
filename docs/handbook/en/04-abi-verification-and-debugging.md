@@ -2,7 +2,7 @@
 
 > **English** | [中文版](../04-abi-verification-and-debugging.md) | [Handbook Index](README.md)
 >
-> Everything you need to go from a blank vendor `.so` to a certified multi-model scorecard — including **12 real-world debugging recipes** and a guide to fair cross-architecture comparison against our 8×NVIDIA B200 baseline.
+> Everything you need to go from a blank vendor `.so` to a certified multi-model scorecard — including **14 real-world debugging recipes** and a guide to fair cross-architecture comparison against our 8×NVIDIA B200 baseline.
 
 ---
 
@@ -29,11 +29,11 @@ Every entrypoint returns `int32_t` and sets a thread-local diagnostic message re
 | Status Code | Meaning | Typical Trigger |
 | -- | -- | -- |
 | `HG_OK` (`0`) | Success | Operation completed or enqueued cleanly |
-| `HG_ERR_INVALID` (`-1`) | Null pointer or invalid scalar | `args == NULL`, `out_bytes == NULL`, `temperature <= 0` |
-| `HG_ERR_SHAPE` (`-2`) | Dimension or alignment mismatch | Mismatched GEMM `K`, `K % 32 != 0`, `n_heads % world_size != 0` |
-| `HG_ERR_UNSUPPORTED` (`-3`) | Unsupported dtype / config | Unsupported `dtype` or `head_dim` |
-| `HG_ERR_WORKSPACE` (`-4`) | Insufficient caller workspace | `workspace_bytes < required` or `workspace == NULL` |
-| `HG_ERR_BACKEND` (`-5`) | Driver / device execution error | Kernel launch error, OOM, multi-rank barrier timeout |
+| `HG_ERR_INVALID` (`1`) | Null pointer or invalid scalar | `args == NULL`, `out_bytes == NULL`, `temperature <= 0` |
+| `HG_ERR_SHAPE` (`2`) | Dimension or alignment mismatch | Mismatched GEMM `K`, `K % 32 != 0`, `n_heads % world_size != 0` |
+| `HG_ERR_UNSUPPORTED` (`3`) | Unsupported dtype / config | Unsupported `dtype` or `head_dim` |
+| `HG_ERR_WORKSPACE` (`4`) | Insufficient caller workspace | `workspace_bytes < required` or `workspace == NULL` |
+| `HG_ERR_BACKEND` (`5`) | Driver / device execution error | Kernel launch error, OOM, multi-rank barrier timeout |
 
 ---
 
@@ -52,17 +52,20 @@ cargo build --release
 | **1. Smoke-test starter skeleton** | `./target/release/hg-verify --backend ./backends/template-vendor/build/libhg_template_vendor.so --ref-backend ./backends/cpu-ref/build/libhg_cpu_ref.so --gate 1 --ops rt01,rt02` |
 | **2. Fast single-op Gate 1 debug** | `./target/release/hg-verify --backend ./libhg_vendor.so --ref-backend ./backends/cpu-ref/build/libhg_cpu_ref.so --spec ./spec/dsv41f/v1/shapes.toml --gate 1 --ops opb1` |
 | **3. Single-op Gate 2 system check** | `./target/release/hg-verify --backend ./libhg_vendor.so --spec ./spec/dsv41f/v1/shapes.toml --gate 2 --ops opb1` |
-| **4. Full `dsv41f/v1` 3-gate certification** | `./target/release/hg-verify --backend ./libhg_vendor.so --ref-backend ./backends/cpu-ref/build/libhg_cpu_ref.so --spec ./spec/dsv41f/v1/shapes.toml --gate all --report-md ./reports/vendor-dsv41f-v1.md --report-json ./reports/vendor-dsv41f-v1.json` |
+| **4. Full `dsv41f/v1` 3-gate certification (jitter-guarded)** | `./target/release/hg-verify --backend ./libhg_vendor.so --ref-backend ./backends/cpu-ref/build/libhg_cpu_ref.so --spec ./spec/dsv41f/v1/shapes.toml --gate all --retest-on-jitter --strict-idle --report-md ./reports/vendor-dsv41f-v1.md --report-json ./reports/vendor-dsv41f-v1.json` |
 | **5. Chained single-layer + 4-step decode anti-drift** | `./target/release/hg-verify --anti-drift --backend ./libhg_vendor.so --ref-backend ./backends/cpu-ref/build/libhg_cpu_ref.so --spec ./spec/dsv41f/v1/shapes.toml --report-md ./reports/vendor-anti-drift-v1.md` |
 | **6. Switch to `glm53/v1` or `hy4/v1`** | Point `--spec` to `./spec/glm53/v1/shapes.toml` or `./spec/hy4/v1/shapes.toml` |
-| **7. Certify Video DiT `mxh3/v1` (`OP-C4~C9`)** | `./target/release/hg-verify --backend ./libhg_vendor.so --ref-backend ./backends/cpu-ref/build/libhg_cpu_ref.so --spec ./spec/mxh3/v1/shapes.toml --gate all --report-md ./reports/vendor-mxh3-v1.md` |
-| **8. Audit runtime `ldd` hygiene** | `./scripts/check-no-python.sh ./libhg_vendor.so` |
+| **7. Certify Video DiT `mxh3/v1` (`OP-C4~C9`)** | `./target/release/hg-verify --backend ./libhg_vendor.so --ref-backend ./backends/cpu-ref/build/libhg_cpu_ref.so --spec ./spec/mxh3/v1/shapes.toml --gate all --retest-on-jitter --report-md ./reports/vendor-mxh3-v1.md` |
+| **8. Coding Agent / CI single-op JSON scoring** | `./target/release/hg-verify --backend ./libhg_vendor.so --ref-backend ./backends/cpu-ref/build/libhg_cpu_ref.so --spec ./spec/dsv41f/v1/shapes.toml --gate all --ops opb1 --retest-on-jitter --json-stdout` |
+| **9. Audit runtime `ldd` hygiene** | `./scripts/check-no-python.sh ./libhg_vendor.so` |
+
+**CLI Exit Code Contract**: `0` = all executed Gate 1 & Gate 2 checks passed (`overall_pass == true`); `1` = verification completed with at least one Gate 1/2 failure (`overall_pass == false`); `2` = CLI argument, `dlopen`, runtime, or `--strict-idle` precheck error.
 
 ---
 
 ## 4.3 Exact Pass Criteria for Gate 1, Gate 2, Gate 3 & Anti-Drift
 
-### Gate 1: Numerical Parity, Negatives & Determinism
+### Gate 1: Numerical Parity, Negatives, Determinism & Anti-Caching
 - **Numerical Parity vs. `cpu-ref`** (zero NaN/Inf required):
   - **BF16 / F32**: $\cos \ge 0.9999$ and $\text{rel\_L2} \le 10^{-2}$
   - **FP8**: $\cos \ge 0.999$ and $\text{rel\_L2} \le 3 \times 10^{-2}$
@@ -70,6 +73,9 @@ cargo build --release
   - **Discrete indices / relayout** (`OP-A4`, `OP-B3`, `OP-B5`, `OP-C7`): **100% exact match**
 - **Negatives**: Invalid pointers, mismatched shapes, and undersized workspaces must return non-zero `hg_status_t` without crashing.
 - **Determinism**: Under `deterministic = 1`, consecutive runs must produce identical SHA-256 output digests.
+- **Dirty-Buffer Pre-Fill & In-Place Input Mutation (Anti-Caching)**:
+  - Full-overwrite output buffers are pre-filled with non-zero sentinel bytes (`0xA5`) before every Gate 1 call to catch unwritten tail/boundary elements.
+  - Core ops (`OP-A1`, `OP-B1`) run an explicit `anti_caching_inplace_mutation` test that reuses the **exact same device pointers**, overwrites input values in-place, fills outputs with `0xA5` / `0x5A`, and asserts the output changes and matches reference math.
 
 ### Gate 2: System Compliance
 - **`ldd` Hygiene**: Zero `libpython`, `libtorch`, or `libc10` (and for pure-source B200: zero `libcublas*`, `libnccl`, `libnvshmem`, `libcudnn`).
@@ -78,16 +84,18 @@ cargo build --release
 - **Static Graph Capture & 100× Replay**: Replaying the captured graph 100× onto zeroed output memory matches eager SHA-256 bit-for-bit.
 - **8-Process Multi-Device Concurrency**: 8 independent OS processes execute `OP-A5` (EP8) and `OP-C7` (Ulysses SP8) cleanly with exact verification.
 
-### Gate 3: Empirical Roofline
-- Measures empirical `beta_peak` (`RT-04`), `F_peak` BF16/FP8 (`OP-A1`), and `B_comm` (`RT-05`).
-- Benchmarks every `shapes.toml` matrix over `20 warmups + 100 Graph-Replay iterations`, reporting median latency, GB/s, TFLOPS, MBU, MFU, and Host Gap.
+### Gate 3: Empirical Roofline, Jitter Guard & Provenance
+- **Idle Precheck**: Queries `RT-01 rt_mem_info` before allocating benchmark buffers; warns on occupied VRAM (`OCCUPIED WARNING`) and aborts with exit code `2` under `--strict-idle`.
+- **Hardware Anchors**: Measures dual bandwidth anchors — Read-Only `beta_ro_peak` (`RT-04`) and Read-Write `beta_rw_peak` (`RT-02` D2D copy) — plus dispatch floor `t0` (`us`), `F_peak` BF16/FP8 (`OP-A1`), and `B_comm` (`RT-05`).
+- **Two-Block Timing & Unclamped Roofline**: Benchmarks every `shapes.toml` matrix over `20 warmups + 100 Graph-Replay iterations` split into two consecutive blocks to report `Median (us)`, `Floor (us)`, `Eff (%)`, `Bound` (`launch_bound` / `memory_bound` / `compute_bound` / `l2_resident`), unclamped `MBU (%)` / `MFU (%)`, `Jitter (%)` (auto-retested up to 2× with `--retest-on-jitter`, flagged `NOISY` if still above `--max-jitter-pct`), and `Host Gap (%)`.
+- **Embedded Provenance**: Every JSON and Markdown report records `provenance` (`backend_sha256`, `backend_size_bytes`, `spec_sha256`, `ldd_needed`, `hostname`, `os_kernel`, `timestamp_utc`) for tamper-evident binary and spec auditing.
 
 ### Chained Anti-Drift (`--anti-drift`)
 - Chains all 10 Phase 1 operators through a complete Attention sublayer + MoE sublayer + **4-step autoregressive decode loop** against `cpu-ref`, requiring tight hidden-state cosine similarity and **100% exact `top1` and sampled `token_id` agreement at every step**.
 
 ---
 
-## 4.4 Troubleshooting Playbook (12 Real-World Failure Patterns)
+## 4.4 Troubleshooting Playbook (14 Real-World Failure Patterns)
 
 | Symptom | Most Likely Root Cause | Fast Fix |
 | -- | -- | -- |
@@ -103,6 +111,8 @@ cargo build --release
 | **10. Gate 2 Graph Replay SHA-256 != Eager** | Reading uninitialized workspace, or mutating a `const` input buffer in-place across 100 replays | Never mutate `const` inputs; ensure operators are idempotent across repeated graph replays |
 | **11. Gate 3 memory-bound MBU stuck at `20%–35%`** | Scalar 16-bit/8-bit global loads causing uncoalesced transactions, or multiple global passes per row | Switch to **128-bit vectorized loads/stores** (`uint4`/`float4`), keep row data in registers, and cut to **1 block barrier** (pushes MBU to `75%–94%`) |
 | **12. `OP-A5` / `OP-C7` 8-process hang/timeout** | All 8 workers bound to device `0`, P2P not enabled, or stale rendezvous files | Bind each worker to `cfg->device_id = rank`; verify inter-device P2P/IPC permissions; isolate sessions by `session_tag` |
+| **13. Gate 1 fails with `0xA5`/`0x5A` garbage or `anti_caching_inplace_mutation` FAIL** | Kernel failed to overwrite trailing/boundary output elements (previously hidden by zero-initialized buffers), or backend cached outputs keyed by device pointer | Audit grid bounds (`thread_idx < total_elems`) so every valid output element is written; never memoize outputs by raw pointer address without reading device contents |
+| **14. Gate 3 shows `NOISY`, `OCCUPIED WARNING`, or `L2_RESIDENT` / `launch_bound`** | Shared-host GPU contention or thermal throttling (`NOISY` / `OCCUPIED WARNING`); small decode working set fitting in L2 (`L2_RESIDENT`, MBU > 100%) or hitting fixed dispatch floor `t0` (`launch_bound`) | Run on an exclusive idle device with `--strict-idle --retest-on-jitter`; treat `L2_RESIDENT` as expected cache reuse (not a bug) and judge `launch_bound` shapes by `Eff (%)` rather than raw MBU |
 
 ---
 
